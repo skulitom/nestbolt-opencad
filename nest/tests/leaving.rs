@@ -416,3 +416,60 @@ fn the_panel_gets_the_question_for_each_layer() {
     let notices = parts_of(&all, &settings(&[])).unwrap_err();
     assert_eq!(notices[0].text, frame.text);
 }
+
+#[test]
+fn a_hole_drawn_on_two_layers_is_not_lost() {
+    let objects = [
+        rect("F", "0", [0.0, 0.0], 420.0, 297.0),
+        rect("P", "CUT", [10.0, 60.0], 80.0, 100.0),
+        arc("A1", "0", [45.0, 90.0], 15.0, 0.0, 180.0),
+        arc("A2", "MARK", [45.0, 90.0], 15.0, 180.0, 360.0),
+    ];
+    let roles = |zero, mark| settings(&[("0", zero), ("CUT", Role::Cut), ("MARK", mark)]);
+    let says =
+        "A closed ring lies on layers 0 and MARK, which have different roles: arc A1 and arc A2.";
+    // With the frame and without it, and with its half on the Cut side.
+    stops(
+        &objects,
+        &roles(Role::LeaveOut, Role::Mark),
+        says,
+        &["A1", "A2"],
+    );
+    for (zero, mark) in [
+        (Role::LeaveOut, Role::Mark),
+        (Role::Mark, Role::LeaveOut),
+        (Role::Cut, Role::Mark),
+        (Role::LeaveOut, Role::Cut),
+    ] {
+        stops(&objects[1..], &roles(zero, mark), says, &["A1", "A2"]);
+    }
+    // What it says to do.
+    let mut whole = objects[1..].to_vec();
+    whole.iter_mut().for_each(|o| o.layer = "CUT".into());
+    assert_eq!(
+        parts_of(&whole, &roles(Role::Cut, Role::Mark)).unwrap(),
+        ["P A1 A2"]
+    );
+    // One role for both is one hole, one mark, or one that stays behind.
+    let s = roles(Role::Mark, Role::Mark);
+    assert_eq!(parts_of(&objects[1..], &s).unwrap(), ["P A1 A2"]);
+    let s = roles(Role::LeaveOut, Role::LeaveOut);
+    assert_eq!(parts_of(&objects[1..], &s).unwrap(), ["P"]);
+    // Beside the parts it is nobody's business, and lines that don't close are none.
+    let mut beside = objects[1..].to_vec();
+    named(&mut beside, "P").geometry = rect("", "", [200.0, 0.0], 80.0, 100.0).geometry;
+    let s = roles(Role::LeaveOut, Role::Mark);
+    assert_eq!(parts_of(&beside, &s).unwrap(), ["P"]);
+    let mut open = objects[1..].to_vec();
+    named(&mut open, "A2").geometry = arc("", "", [45.0, 90.0], 15.0, 180.0, 300.0).geometry;
+    assert_eq!(parts_of(&open, &s).unwrap(), ["P A2"]);
+    // Nor is a bend line that is drawn twice, a little beside itself, nor a hem.
+    for beside in [0.0, 0.05, 4.0] {
+        let bends = [
+            objects[1].clone(),
+            line("B1", "0", [20.0, 100.0], [80.0, 100.0]),
+            line("B2", "MARK", [20.0, 100.0 + beside], [80.0, 100.0 + beside]),
+        ];
+        assert_eq!(parts_of(&bends, &s).unwrap(), ["P B2"], "{beside}");
+    }
+}

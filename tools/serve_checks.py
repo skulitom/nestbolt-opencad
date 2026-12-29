@@ -207,7 +207,7 @@ class Checks:
         doc = ezdxf.new("R2010", units=4)
         for layer in layers:
             doc.layers.add(layer)
-        chosen = draw(doc)
+        self.chosen = chosen = draw(doc)
         path = self.path.with_name(f"{name}.dxf")
         doc.saveas(path)
         program = self.program
@@ -311,6 +311,43 @@ class Checks:
         self.place()
         layers = sorted(e["layer"] for e in self.program.must(self.program.ask("query", limit=100))["entities"])
         self.say("parts on a layer Sheet keep a layer of their own", layers.count("NEST_SHEET") == 1, layers)
+
+        def alike(doc):
+            model = doc.modelspace()
+            line = lambda layer, x: model.add_line((x + 20, 30), (x + 80, 30), dxfattribs={"layer": layer})
+            self.plain = [self.outline(model, "SHEET", (0, 200)), self.outline(model, "Sheet_Layer", (200, 200))]
+            return [self.outline(model, "SHEET"), line("Sheet_Layer", 0), self.outline(model, "xref|CUT", (200, 0)),
+                    line("XREF_cut", 200)]
+        four = ("SHEET", "Sheet_Layer", "xref|CUT", "XREF_cut")
+        program = self.program
+
+        def placed():
+            """By the layer of the originals the layers of their copies."""
+            self.nest()
+            self.place()
+            entities = program.must(program.ask("query", limit=100))["entities"]
+            layers = {entity["handle"]: entity["layer"] for entity in entities}
+            pairs = {(layers[o["original"]], layers[o["new"]].upper()) for o in json.loads(self.trace.read_text())["objects"]}
+            return sorted(pairs)
+        self.own("alike", four, alike)
+        pairs = placed()
+        self.say("layers with names alike go to layers of their own", len(pairs) == 4 == len({new for _, new in pairs}) and
+                 ("Sheet_Layer", "NEST_SHEET_LAYER") in pairs, pairs)
+        path = self.path.with_name("alike-placed.dxf")
+        program.must(program.act("save", path=str(path.resolve()), overwrite=True))
+        program.open(path)
+        program.must(program.act("select", handles=[e.dxf.handle for e in self.chosen]))
+        program.command("NEST")
+        again = placed()
+        self.say("and to the same ones after the file was opened again", again == pairs, again)
+
+        self.own("alike", four, alike)
+        for plate in self.plain:
+            program.must(program.act("select", handles=[plate.dxf.handle]))
+            program.command("NEST")
+            pairs = placed()
+        self.say("nor does one go to the layer of an earlier nest that is another's", pairs != [("Sheet_Layer", "NEST_SHEET_LAYER")],
+                 pairs)
 
     def next_drawing(self):
         """What was left out in one drawing is not left out in the next."""
@@ -748,6 +785,9 @@ class Checks:
         self.nested()
         self.place()
         program.number("copies", 3)
+        text = program.status()
+        self.say("with another number the panel still says that the layout was placed",
+                 text.startswith("The last layout is placed") and text.endswith(CHANGED), text)
         text = self.nest()
         self.say("Nest works again right after Place", "6 of 6 copies" in text, text)
         # Pressed before the panel has caught up with another selection.

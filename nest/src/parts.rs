@@ -266,7 +266,12 @@ impl Drawing<'_> {
                     if first {
                         return Err(notices.collect());
                     }
-                    detail = forks.iter().cloned().chain(notices).collect();
+                    let mixed = self.mixed_rings(|r| r.iter().any(|&i| self.is_cut(i)));
+                    detail = mixed
+                        .into_iter()
+                        .chain(forks.clone())
+                        .chain(notices)
+                        .collect();
                     if !all {
                         break;
                     }
@@ -1070,14 +1075,20 @@ impl Drawing<'_> {
             handle: self.objects[i].handle.clone(),
             shape: self.objects[i].geometry.clone(),
         };
-        // Nothing is nested over a mark: a hole with one in it counts as material.
-        let marks: Vec<Vec<P>> = (found.others.iter())
-            .filter_map(|&i| match self.text_path(i) {
-                Some(path) => Some(path.to_vec()),
-                None => Some(self.curves[i].as_ref()?.points.clone()),
-            })
+        // Nothing is nested over a mark: a hole with one in it counts as material. A text may be
+        // anywhere in its box, which may also hold the whole hole.
+        let boxes: Vec<[P; 4]> = (found.others.iter())
+            .filter_map(|&i| self.local(self.objects[i].extent?))
+            .map(|[x0, y0, x1, y1]| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
             .collect();
-        let is_free = |h: &Loop| !marks.iter().any(|m| lies(m, &h.ring, band).inside);
+        let marks: Vec<Vec<P>> = (found.others.iter())
+            .filter_map(|&i| Some(self.curves[i].as_ref()?.points.clone()))
+            .chain(boxes.iter().map(|b| closed_path(b)))
+            .collect();
+        let is_free = |h: &Loop| {
+            !marks.iter().any(|m| lies(m, &h.ring, band).inside)
+                && !boxes.iter().any(|b| contains(b, h.ring[0]))
+        };
         let mut open: Vec<&Loop> = (found.holes.iter())
             .filter(|h| h.area >= least && !h.filled && is_free(h))
             .collect();

@@ -61,6 +61,7 @@ impl Drawing {
         match &self.run {
             Some(run) if self.form.asks_for(&self.rows, &run.settings) => run.text(false),
             Some(_) if self.can_place() => format!("{CHANGED} Place still draws the layout from before."),
+            Some(run) if run.is_placed() => format!("The last layout is placed. UNDO takes it out again.\n{CHANGED}"),
             Some(_) => CHANGED.into(),
             None if self.rows.iter().any(|row| row.selected) => "Check the layers, then press Nest.".into(),
             None => panel::SELECT.into(),

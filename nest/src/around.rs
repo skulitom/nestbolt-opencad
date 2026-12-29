@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::guess::guesses;
-use crate::parts::{Drawing, Found, Nested, Trouble, apart, going, is_result, short};
+use crate::parts::{Drawing, Found, Nested, Trouble, apart, going, is_result, list, short};
 use crate::rims::{self, GAPS, Rim, closed_path};
-use crate::shape::{Curve, lies};
+use crate::shape::{Curve, P, area, far, lies};
 use crate::{Geometry, Notice, Object, Role};
 
 fn capital(mut text: String) -> String {
@@ -210,12 +210,18 @@ impl Drawing<'_> {
             let layer = self.objects[rim.objects[0]].layer.as_str();
             behind.entry(layer).or_default().push(rim);
         }
-        let mut wrong = vec![];
+        let in_parts = |ring: &[usize]| {
+            let points = |&i: &usize| Some(&self.curves[i].as_ref()?.points);
+            let lines: Vec<&Vec<P>> = ring.iter().filter_map(points).collect();
+            let inside = |f: &Found| lines.iter().all(|l| lies(l, &f.outer.ring, band).inside);
+            found.iter().any(inside)
+        };
+        let mut wrong = self.mixed_rings(in_parts);
         if !around.is_empty() {
             let mut all = rims_of(&|_| true);
             let layers: BTreeSet<&String> = self.objects.iter().map(|o| &o.layer).collect();
             all.extend(layers.into_iter().flat_map(|l| on_layer(l)));
-            wrong = self.half_left_out(&around, &behind, &all, band);
+            wrong.extend(self.half_left_out(&around, &behind, &all, band));
         }
         let (mut asked, mut said) = (Grouped::new(), Grouped::new());
         for (rim, parts) in around {
@@ -299,6 +305,49 @@ impl Drawing<'_> {
         };
         let behind = behind.into_iter().filter(|(_, rims)| !rims.is_empty());
         Ok(said.into_iter().map(say).chain(behind.map(stay)).collect())
+    }
+
+    /// Rings whose pieces have different roles: half a hole would stay behind or become a mark.
+    pub fn mixed_rings(&self, of_interest: impl Fn(&[usize]) -> bool) -> Vec<Notice> {
+        let gaps = [GAPS[0], GAPS[1]];
+        let mut by_role: BTreeMap<Option<u8>, Vec<(usize, &Curve)>> = BTreeMap::new();
+        for (i, curve) in self.curves.iter().enumerate() {
+            let Some(curve) = curve.as_ref().filter(|c| !c.closed && c.points.len() > 1) else {
+                continue;
+            };
+            let role = self.role(i).map(|r| r as u8);
+            by_role.entry(role).or_default().push((i, curve));
+        }
+        if by_role.len() < 2 {
+            return vec![];
+        }
+        // What closes among lines of one role is whole.
+        let mut left = vec![];
+        for lines in by_role.values() {
+            let whole = rims::rims(lines, &gaps, 0.0).into_iter();
+            let whole: BTreeSet<usize> = whole.flat_map(|r| r.objects).collect();
+            left.extend(lines.iter().copied().filter(|(i, _)| !whole.contains(i)));
+        }
+        // Two lines side by side go round nothing.
+        let is_wide = |r: &Rim| {
+            let path = closed_path(&r.ring);
+            let length: f64 = path.windows(2).map(|w| far(w[0], w[1])).sum();
+            area(&r.ring) > gaps[1] * length
+        };
+        let rings = rims::rims(&left, &gaps, 0.0).into_iter().filter(is_wide);
+        let rings = rings.map(|r| r.objects);
+        let say = |ring: Vec<usize>| {
+            let layers: BTreeSet<&str> = (ring.iter())
+                .map(|&i| self.objects[i].layer.as_str())
+                .collect();
+            let layers = list(layers.into_iter().map(str::to_owned));
+            let names = list(ring.iter().map(|&i| self.name(i)));
+            let text = format!(
+                "A closed ring lies on layers {layers}, which have different roles: {names}. Put all of it on one layer: a hole on Cut, an engraving on Mark."
+            );
+            self.about(&ring, text)
+        };
+        rings.filter(|r| of_interest(r)).map(say).collect()
     }
 
     /// A layer may be left out for the sake of the drawing's frame, and then for nothing else: what

@@ -269,9 +269,9 @@ impl Nestbolt {
         let right = reader.right_end(&others, right.unwrap_or(area[2]), width).map_err(again)?;
         let origin = [right + width / 10.0, area[1]];
         let layers = reader.layers().map_err(again)?;
-        place::free_layers(&run.objects, &run.settings, &layers)
+        let names = place::free_layers(&run.objects, &run.settings, &layers)
             .map_err(|shut| format!("Not placed. {shut} Then press Place again."))?;
-        let placing = place::placing(&layout, &run.settings, &run.originals, &layers, origin)
+        let placing = place::placing(&layout, &run.settings, &run.originals, &layers, &names, origin)
             .map_err(|error| format!("Not placed: {error}. Press Nest again."))?;
         let refused = write::would_refuse(host, &placing.changes).map_err(again)?;
         if let Some(first) = refused.first() {

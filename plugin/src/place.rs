@@ -25,11 +25,55 @@ pub fn changed(
     pairs.filter(|(_, old)| now.get(&old.handle) != Some(old)).map(|(object, _)| object.handle.clone()).collect()
 }
 
-/// A layer's name on the sheets. A layer of an attached drawing has a `|` in its name, which a new one can't have, and
-/// parts on a layer called "Sheet" don't go to the layer of the sheets' edges.
-fn layer_on_sheet(layer: &str) -> String {
-    let name = format!("{}{}", read::OWN_LAYERS, layer.replace('|', "_"));
-    if name.eq_ignore_ascii_case(SHEET_LAYER) { format!("{name}_LAYER") } else { name }
+/// The beginning of a new layer's description; its original's name follows.
+const COPIES_OF: &str = "Copies of ";
+
+/// As the program compares the names of layers.
+fn key(layer: &str) -> String {
+    layer.to_uppercase()
+}
+
+/// The names of the layers on the sheets, by the `key` of the originals' layers. No two of these share one, nor does one
+/// get a layer of the drawing that has the copies of another.
+pub struct Names(BTreeMap<String, String>);
+
+impl Names {
+    fn new<'a>(used: impl Iterator<Item = &'a str>, layers: &[LayerDef]) -> Self {
+        // A layer of an attached drawing has a `|` in its name, which a new one can't have, and parts on a layer called
+        // "Sheet" don't go to the layer of the sheets' edges.
+        let usual = |layer: &str| {
+            let name = format!("{}{}", read::OWN_LAYERS, layer.replace('|', "_"));
+            if key(&name) == SHEET_LAYER { format!("{name}_LAYER") } else { name }
+        };
+        let is_plain = |layer: &str| usual(layer).strip_prefix(read::OWN_LAYERS) == Some(layer);
+        let mut used: Vec<&str> = used.collect();
+        used.sort_by_key(|layer| !is_plain(layer));
+        let mut names: BTreeMap<String, String> = BTreeMap::new();
+        for layer in used {
+            if names.contains_key(&key(layer)) {
+                continue;
+            }
+            let is_free = |name: &String| {
+                let there = layers.iter().find(|there| key(&there.name) == key(name));
+                let whose =
+                    there.map(|there| there.description.as_deref().and_then(|text| text.strip_prefix(COPIES_OF)));
+                let own = match whose {
+                    Some(Some(whose)) => key(whose) == key(layer),
+                    Some(None) => is_plain(layer) && *name == usual(layer),
+                    None => true,
+                };
+                own && !names.values().any(|taken| key(taken) == key(name))
+            };
+            let more = (2..).map(|number| format!("{}_{number}", usual(layer)));
+            let name = std::iter::once(usual(layer)).chain(more).find(is_free).unwrap_or_default();
+            names.insert(key(layer), name);
+        }
+        Self(names)
+    }
+
+    fn of(&self, layer: &str) -> &str {
+        self.0.get(&key(layer)).map_or("", String::as_str)
+    }
 }
 
 fn takes_part(object: &Object, settings: &Settings) -> bool {
@@ -37,14 +81,15 @@ fn takes_part(object: &Object, settings: &Settings) -> bool {
     object.selected && !read::is_own_layer(&object.layer) && role != Some(&Role::LeaveOut)
 }
 
-/// Whether the copies can go on their layers and be seen there: one of an earlier nest can be locked, off or frozen.
-pub fn free_layers(objects: &[Object], settings: &Settings, layers: &[LayerDef]) -> Result<(), String> {
+/// The layers for the copies, if these can go there and be seen: one of an earlier nest can be locked, off or frozen.
+pub fn free_layers(objects: &[Object], settings: &Settings, layers: &[LayerDef]) -> Result<Names, String> {
     let used: BTreeSet<&str> =
         objects.iter().filter(|object| takes_part(object, settings)).map(|object| object.layer.as_str()).collect();
-    if let Some(long) = used.iter().find(|layer| layer_on_sheet(layer).chars().count() > LONGEST) {
+    let names = Names::new(used.iter().copied(), layers);
+    if let Some(long) = used.iter().find(|layer| names.of(layer).chars().count() > LONGEST) {
         return Err(format!("The name of layer {long} is too long for a copy of it. Give it a shorter one."));
     }
-    let used: Vec<String> = used.into_iter().map(layer_on_sheet).chain([SHEET_LAYER.to_owned()]).collect();
+    let own: BTreeSet<String> = names.0.values().map(|name| key(name)).chain([SHEET_LAYER.to_owned()]).collect();
     let ways = |layer: &LayerDef| {
         let ways = [
             (layer.locked, "locked", "Unlock it"),
@@ -53,11 +98,11 @@ pub fn free_layers(objects: &[Object], settings: &Settings, layers: &[LayerDef])
         ];
         ways.into_iter().find(|(is, ..)| *is == Some(true)).map(|(_, is, way)| (is, way))
     };
-    let shut = layers.iter().filter(|layer| used.iter().any(|name| name.eq_ignore_ascii_case(&layer.name)));
+    let shut = layers.iter().filter(|layer| own.contains(&key(&layer.name)));
     let shut: Vec<String> =
         shut.filter_map(|layer| ways(layer).map(|(is, way)| format!("Layer {} is {is}. {way}.", layer.name))).collect();
     if shut.is_empty() {
-        return Ok(());
+        return Ok(names);
     }
     Err(format!("The copies go on layers of their own, from an earlier nest. {}", shut.join(" ")))
 }
@@ -112,6 +157,7 @@ pub fn placing(
     settings: &Settings,
     originals: &[DrawingObject],
     layers: &[LayerDef],
+    names: &Names,
     origin: [f64; 2],
 ) -> Result<Placing, String> {
     let by_handle: BTreeMap<&str, &DrawingObject> =
@@ -131,7 +177,7 @@ pub fn placing(
             let new = DrawingObject {
                 handle: None,
                 space: Some("Model".into()),
-                layer: Some(layer_on_sheet(layer)),
+                layer: Some(names.of(layer).to_owned()),
                 shape,
                 ..(*original).clone()
             };
@@ -145,12 +191,13 @@ pub fn placing(
     }
 
     // A layer that is there already, from an earlier nest, stays as the person has it.
-    let find = |name: &str| layers.iter().find(|layer| layer.name.eq_ignore_ascii_case(name));
+    let find = |name: &str| layers.iter().find(|layer| key(&layer.name) == key(name));
     let sheet = LayerDef { name: SHEET_LAYER.into(), color: Some(ObjectColor::Index(8)), ..LayerDef::default() };
     let copied = used.into_iter().map(|layer| {
         let own = find(layer);
         LayerDef {
-            name: layer_on_sheet(layer),
+            name: names.of(layer).to_owned(),
+            description: Some(format!("{COPIES_OF}{layer}")),
             color: own.and_then(|own| own.color),
             linetype: own.and_then(|own| own.linetype.clone()),
             lineweight: own.and_then(|own| own.lineweight),
@@ -316,7 +363,8 @@ mod tests {
             unplaced: Vec::new(),
             asked: 2,
         };
-        let placing = placing(&layout, &settings(), &originals, &layers, [1000.0, 7.0]).unwrap();
+        let names = |layers: &[LayerDef]| Names::new(["CUT", "xref|MARK"].into_iter(), layers);
+        let placing = placing(&layout, &settings(), &originals, &layers, &names(&layers), [1000.0, 7.0]).unwrap();
         let layer = |change: &DrawingChange| match change {
             DrawingChange::Layer(layer) => (layer.name.clone(), layer.color),
             _ => panic!("no layer"),
@@ -338,10 +386,32 @@ mod tests {
         assert_eq!(placing.sheet(&handles).unwrap(), "B3");
         assert_eq!(placing.written[3], (1, "A2".to_owned()));
         let there = [LayerDef { name: "nest_sheet".into(), ..LayerDef::default() }, layers[0].clone()];
-        let again = super::placing(&layout, &settings(), &originals, &there, [0.0; 2]).unwrap();
+        let again = super::placing(&layout, &settings(), &originals, &there, &names(&there), [0.0; 2]).unwrap();
         assert_eq!(layer(&again.changes[0]).0, "NEST_CUT", "a layer that is there is left alone");
         let gone = Layout { copies: vec![Copy { members: vec!["A9".into()], ..copy(1, 0, [0.0; 2]) }], ..layout };
-        assert!(super::placing(&gone, &settings(), &originals, &layers, [0.0; 2]).is_err());
+        assert!(super::placing(&gone, &settings(), &originals, &layers, &names(&layers), [0.0; 2]).is_err());
+    }
+
+    #[test]
+    fn every_layer_has_a_layer_of_its_own_on_the_sheets() {
+        let names = |used: &[&str], there: &[(&str, &str)]| {
+            let layer = |(name, text): &(&str, &str)| LayerDef {
+                name: (*name).into(),
+                description: Some((*text).into()),
+                ..LayerDef::default()
+            };
+            let names = Names::new(used.iter().copied(), &Vec::from_iter(there.iter().map(layer)));
+            used.iter().map(|layer| names.of(layer).to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&["Sheet", "SHEET_LAYER"], &[]), ["NEST_Sheet_LAYER_2", "NEST_SHEET_LAYER"]);
+        assert_eq!(names(&["xref|CUT", "XREF_cut", "Cut", "CUT"], &[])[..2], ["NEST_xref_CUT_2", "NEST_XREF_cut"]);
+        assert_eq!(names(&["Cut", "CUT"], &[]), ["NEST_Cut"; 2], "one layer, spelled in two ways");
+        // One that is there is the same layer's again, or it is another's.
+        let there =
+            [("nest_xref_cut", "Copies of XREF|cut"), ("NEST_CUT", ""), ("NEST_SHEET_LAYER", "Copies of Sheet")];
+        assert_eq!(names(&["xref|CUT", "CUT", "Sheet"], &there), ["NEST_xref_CUT", "NEST_CUT", "NEST_Sheet_LAYER"]);
+        assert_eq!(names(&["xref_CUT", "SHEET_LAYER"], &there), ["NEST_xref_CUT_2", "NEST_SHEET_LAYER_2"]);
+        assert_eq!(names(&["a|B"], &[("NEST_a_B", "")]), ["NEST_a_B_2"], "nobody knows whose it is");
     }
 
     #[test]

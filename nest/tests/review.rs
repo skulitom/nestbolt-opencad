@@ -89,6 +89,32 @@ fn nothing_is_nested_over_a_mark_in_an_opening() {
     let mut name = text("4", "MARK", [5.0, 50.0]);
     name.extent = Some([5.0, 50.0, 30.0, 53.0]);
     assert_eq!(sheets(&[name]), 2);
+    // Lines of a paragraph that reach into it away from the diagonal of their box, or all over it.
+    let mut lines = text("4", "MARK", [2.0, 98.0]);
+    for extent in [
+        [2.0, 5.0, 98.0, 98.0],
+        [2.0, 70.0, 98.0, 99.0],
+        [40.0, 2.0, 98.0, 30.0],
+    ] {
+        lines.extent = Some(extent);
+        assert_eq!(sheets(&[lines.clone()]), 2, "{extent:?}");
+    }
+    let mut small = frame.clone();
+    small[1] = rect("2", "CUT", [60.0, 8.0], 35.0, 10.0);
+    small[2] = rect("3", "CUT", [200.0, 0.0], 25.0, 4.0);
+    s.sheet = [112.0, 112.0];
+    s.gap = 0.5;
+    let sheets = |extent: Option<[f64; 4]>| {
+        let mut name = text("4", "MARK", [5.0, 30.0]);
+        name.extent = extent;
+        let objects = [&small[..], &[name]].concat();
+        run(&objects, &s).1.sheets
+    };
+    assert_eq!(sheets(None), 1);
+    assert_eq!(sheets(Some([5.0, 10.0, 95.0, 30.0])), 2);
+    s = settings(&[CUT, MARK]);
+    s.sheet = [112.0, 112.0];
+    let sheets = |more: &[Object]| run(&[&frame[..], more].concat(), &s).1.sheets;
     // Beside the opening it does no harm.
     assert_eq!(sheets(&[line("4", "MARK", [0.0, 5.0], [100.0, 5.0])]), 1);
 }
