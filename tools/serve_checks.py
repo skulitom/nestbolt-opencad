@@ -1,8 +1,13 @@
 """What must hold around a nest, tried in the real program: python tools/serve.py checks"""
+import itertools
+import json
 import math
+import random
+import re
 import time
 
 import ezdxf
+import ezdxf.bbox
 import ezdxf.math
 
 import serve
@@ -35,7 +40,8 @@ class Checks:
     def __init__(self, options):
         self.path = options.run / "checks.dxf"
         self.selected, self.plate, self.hole = drawing(self.path)
-        self.program = serve.Program(options.program, options.dist, options.run)
+        self.trace = (options.run / "checks-trace.json").resolve()
+        self.program = serve.Program(options.program, options.dist, options.run, NESTBOLT_OPENCAD_TRACE=str(self.trace))
         self.failed = 0
         self.only = options.drawing
 
@@ -73,7 +79,7 @@ class Checks:
         checks = (self.panel, self.units, self.placing, self.many, self.drawings, self.changes, self.stopping,
                   self.overtaken, self.shut_layers, self.debris, self.texts, self.names, self.next_drawing, self.blocks,
                   self.frame, self.places,
-                  self.questions, self.leaving, self.sticky, self.again, self.anchors)
+                  self.questions, self.leaving, self.sticky, self.memory, self.sequence, self.again, self.anchors)
         for check in checks:
             if not self.only or check.__name__ in self.only:
                 check()
@@ -593,6 +599,148 @@ class Checks:
         program.must(program.act("entities_transform", handles=[hole[0].dxf.handle], action="move", vector=move))
         text = self.nest()
         self.say("but it is asked about once it has one", text == "Choose what layer 0 is.", text)
+
+    def memory(self):
+        """A layer left out before it had holes on it: the answer does not cover them, whatever it was given for."""
+        program = self.program
+        select = lambda objects: program.must(program.act("select", handles=[e.dxf.handle for e in objects]))
+        role = lambda: program.fields()["layer 0"]["value"]["text"]
+        plates = []
+
+        def holed(model, at):
+            plates[:] = [self.outline(model, at=(x, at), size=(100, 60)) for x in (1000, 1120, 1240)]
+            return [model.add_circle((x, at + 30), 10, dxfattribs={"layer": "0"}) for x in (1050, 1170, 1290)]
+
+        def legend(doc):
+            model = doc.modelspace()
+            self.holes = holed(model, 0)
+            self.box = [self.outline(model, "0", (0, 200), (150, 40))]
+            return [self.outline(model), *self.box]
+        self.own("legend", ("CUT",), legend, answer=None)
+        program.choose("layer 0", "leave")
+        text = self.nest()
+        self.say("a legend's box is left out", "1 of 1 copy" in text, text)
+        select(plates + self.holes)
+        self.say("holes on its layer are asked about", role() == "Choose...", role())
+        line = "Layer 0 was left out, but now 3 outlines on it lie inside your parts."
+        self.say("with what has changed", line in program.notes(), program.notes())
+        program.choose("layer 0", "cut")
+        if program.fields()["layer CUT"]["value"]["text"] == "Choose...":
+            program.choose("layer CUT", "cut")
+        text = self.nest()
+        self.say("cut, they are holes", "3 parts, 3 holes" in text, text)
+
+        def frame(doc):
+            model = doc.modelspace()
+            self.outline(model, "0", (-20, -20), (300, 200))
+            self.holes = holed(model, 0)
+            self.part = self.outline(model)
+            return [self.part]
+        self.own("frame", ("CUT",), frame, answer=None)
+        text = self.nest()
+        self.say("a frame that is not selected stops", "copy on" not in text, text)
+        program.choose("layer 0", "leave")
+        text = self.nest()
+        self.say("left out, it does not", "1 of 1 copy" in text, text)
+        select(plates)
+        text = self.nest()
+        self.say("holes on its layer, not selected, are asked about", text == "Choose what layer 0 is.", text)
+        text = program.status()
+        self.say("with what has changed and what to do", line in text and "select them too" in text, text)
+        select([self.part])
+        text = self.nest()
+        text = self.nest() if "New in the list" in text else text
+        self.say("the frame has kept its answer", "1 of 1 copy" in text, text)
+
+        # The answer is as old as the layout: what was drawn since is not covered.
+        self.own("legend", ("CUT",), legend, answer=None)
+        program.choose("layer 0", "leave")
+        self.nest()
+        program.command("-LAYER S 0 ")
+        program.command("CIRCLE 50,30 5")
+        self.refused("Place after a hole was drawn on a layer that is left out", "1 outline on it lies inside", self.place)
+
+        # Handles are the same in every drawing that begins alike.
+        path = self.path.with_name("twin.dxf")
+        path.write_bytes(self.path.with_name("legend.dxf").read_bytes())
+        program.open(path, tab=False)
+        select(self.box)
+        program.command("NEST")
+        self.say("another drawing begins without answers", role() == "Cut", role())
+
+    def sequence(self):
+        """Selections and answers in any order: a layout without all that lies in a part, or without what a part lies
+        in, says so before Place."""
+        program, groups = self.program, {}
+
+        def draw(doc):
+            model = doc.modelspace()
+            box = lambda layer, x, y, w, h: self.outline(model, layer, (x, y), (w, h))
+            ring = lambda layer, x, y: model.add_circle((x, y), 8, dxfattribs={"layer": layer})
+            groups.update({
+                "frame": [box("0", 0, 0, 420, 297)],
+                "plates in it": [box("CUT", x, 60, 80, 100) for x in (20, 115)],
+                "their holes": [ring("HOLES", 60, 110), ring("0", 155, 110)],
+                "legend": [box("0", 0, 400, 150, 40)],
+                "plates": [box("CUT", x, 0, 100, 60) for x in (1000, 1120)],
+                "holes on 0": [ring("0", 1050, 30), *(
+                    model.add_arc((1170, 30), 8, start, start + 180, dxfattribs={"layer": "0"}) for start in (0, 180))],
+                "plate on 0": [box("0", 1000, 200, 200, 100)],
+                "holes in it": [ring("HOLES", x, 250) for x in (1050, 1150)],
+            })
+            return groups["plates"]
+        self.own("sequence", ("CUT", "HOLES"), draw)
+        boxes = {}
+        for entity in itertools.chain(*groups.values()):
+            box = ezdxf.bbox.extents([entity])
+            boxes[entity.dxf.handle] = (box.extmin.x, box.extmin.y, box.extmax.x, box.extmax.y, entity.dxf.layer)
+        inside = lambda a, b: b[0] < a[0] and b[1] < a[1] and a[2] < b[2] and a[3] < b[3]
+        pairs = [(a, b) for a, b in itertools.permutations(boxes, 2) if inside(boxes[a][:4], boxes[b][:4])]
+        dice, layouts, untold = random.Random(4), 0, []
+        # Mostly what a person would do, or nearly every try would be refused.
+        scenes = [("plates in it", "their holes", "frame"), ("plates", "holes on 0", "legend"), ("plate on 0", "holes in it")]
+        likely = {"Cut": 6, "Leave out": 3, "Mark": 1, "Stop if on a part": 1}
+        for step in range(40):
+            some = [name for scene in dice.sample(scenes, dice.choice((1, 1, 2))) for name, share in
+                    zip(scene, (0.9, 0.6, 0.3)) if dice.random() < share] or ["plates"]
+            program.must(program.act("select", handles=[e.dxf.handle for name in some for e in groups[name]]))
+            trail = [some]
+            for attempt in range(6):
+                for name, field in program.fields().items():
+                    if not name.startswith("layer "):
+                        continue
+                    if dice.random() < (0.8 if field["value"]["text"] == "Choose..." else 0.1 + 0.05 * attempt):
+                        options = [option for option in field["options"] if option in likely]
+                        option = dice.choices(options, [likely[option] for option in options])[0]
+                        program.choose(name, option)
+                        trail.append(f"{name}: {option}")
+                try:
+                    program.button("run")
+                except serve.Refused as refused:
+                    trail.append(str(refused))
+                    continue
+                while re.search(r"^(Finding|Finishing|\d+ s left\. No)", text := program.status(), re.MULTILINE):
+                    program.wait(100, 500)
+                if " so far" in text:
+                    text = program.button("stop")
+                trail.append(text)
+                if "Place draws it" in text:
+                    break
+            else:
+                continue
+            layouts += 1
+            self.place()
+            copies = json.loads(self.trace.read_text())["copies"]
+            for members in (set(copy["members"]) for copy in copies):
+                for pair in pairs:
+                    inner, outer = (handle in members for handle in pair)
+                    layer = boxes[pair[1] if inner else pair[0]][4]
+                    said = rf"inside (an outline|outlines) on layer {layer} that|your parts (is|are) left out \(layer {layer}\)"
+                    if inner != outer and not re.search(said, text):
+                        untold.append((step, pair, trail))
+            program.must(program.act("undo"))
+        self.say(f"{layouts} layouts of 40 selections in any order miss nothing unsaid", layouts > 10 and not untold,
+                 (layouts, untold[:2]))
 
     def again(self):
         """After Place the parts are still selected: another number, and Nest works."""

@@ -4,6 +4,8 @@ Select the parts in your drawing, press **Nest**, and get them laid out on sheet
 
 **Version 0.1.0 is not released yet.** This page describes what is on the main branch.
 
+![The panel beside five selected plates. It says: 5 parts, 15 holes, 5 marks, and 20 of 20 copies on 2 sheets so far.](docs/panel.png)
+
 ## How it works
 
 1. Select the objects of your parts: outlines, holes, bend lines, part numbers.
@@ -11,6 +13,8 @@ Select the parts in your drawing, press **Nest**, and get them laid out on sheet
 3. Fill in the sheet's width and height, the gap between parts and the margin at the edge, in the drawing's own units. The plugin proposes what each layer is: **Cut**, **Mark** or **Leave out**. Where a drawing can be read in two ways, it asks you to choose.
 4. Press **Nest**. The panel says what it understood, for example "32 parts, 118 holes, 40 marks". Read that line. You can go on drawing while it searches for 10, 30 or 60 seconds.
 5. Press **Place**. The sheets appear to the right of your drawing. Your originals are not touched, and one undo takes the whole layout away.
+
+![A large plate and two dozen small parts, and beside them the sheet with all 25 placed. The small parts lie in the large plate's opening.](docs/placed.png)
 
 Each copy is made from your own objects, so an arc stays an arc. The copies are on layers named `NEST_` and the original layer, the sheets on `NEST_SHEET`.
 

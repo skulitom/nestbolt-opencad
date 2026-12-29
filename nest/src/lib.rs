@@ -14,7 +14,7 @@ mod place;
 mod rims;
 mod shape;
 
-pub use guess::Question;
+pub use guess::{Proposal, Question};
 pub use model::*;
 
 /// The parts of a selection, each proved alone (see README, "What it refuses").
@@ -48,9 +48,10 @@ pub fn guess_roles(objects: &[Object]) -> BTreeMap<String, Role> {
     guess::guess_roles(objects)
 }
 
-/// The same for a panel that asks: the guess for each layer, or what to ask the person about it.
-/// Every layer with something selected is there, and none that begins with NEST_.
-pub fn proposals(objects: &[Object]) -> BTreeMap<String, Result<Role, Question>> {
+/// The same for a panel that asks: for each layer the guess or the question, and the outlines that
+/// an answer is about. Only what is selected decides the guess. A layer with nothing selected and
+/// one that begins with NEST_ are there for their outlines, as `Mark`.
+pub fn proposals(objects: &[Object]) -> BTreeMap<String, Proposal> {
     guess::proposals(objects)
 }
 

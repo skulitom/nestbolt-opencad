@@ -137,8 +137,14 @@ impl Chains {
     /// The box round what is left of a net when its loose ends are taken off.
     fn net(&self, chain: &[usize], curves: &[&Curve]) -> Option<Vec<P>> {
         let mut left = chain.to_vec();
+        // The same line twice goes round nothing.
+        let mut straight = BTreeSet::new();
+        left.retain(|&i| {
+            let [a, b] = self.ends[i];
+            curves[i].points.len() > 2 || straight.insert((a.min(b), a.max(b)))
+        });
         let mut meeting: BTreeMap<usize, usize> = BTreeMap::new();
-        for p in chain.iter().flat_map(|&i| self.ends[i]) {
+        for p in left.iter().flat_map(|&i| self.ends[i]) {
             *meeting.entry(p).or_default() += 1;
         }
         loop {

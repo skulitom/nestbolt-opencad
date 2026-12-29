@@ -99,7 +99,7 @@ fn texts(notices: &[Notice]) -> String {
 pub fn reasons(notices: &[Notice], most: usize) -> String {
     let mut lines: Vec<String> = notices.iter().take(most).map(|notice| notice.text.clone()).collect();
     if notices.len() > most {
-        lines.push(format!("And {} more.", notices.len() - most));
+        lines.push(format!("And {} more, see the command line.", notices.len() - most));
     }
     lines.join("\n")
 }
@@ -416,7 +416,7 @@ pub mod tests {
         assert_eq!(run.text(true).matches("The text 22").count(), 1);
         assert!(run.text(false).ends_with("Place draws it to the right of your drawing."));
         run.phase = Phase::Refused((0..4).map(|n| notice(&format!("Reason {n}."))).collect());
-        assert_eq!(run.text(false), "Reason 0.\nAnd 3 more.");
+        assert_eq!(run.text(false), "Reason 0.\nAnd 3 more, see the command line.");
         assert_eq!(run.text(true), "Reason 0.\nReason 1.\nReason 2.\nReason 3.");
     }
 }

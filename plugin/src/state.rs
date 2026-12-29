@@ -12,6 +12,8 @@ use crate::run::Run;
 pub struct Drawing {
     pub form: Form,
     pub rows: Vec<Row>,
+    /// The selection that the rows and roles are from.
+    pub selected: Vec<String>,
     /// The last nest, running or over.
     pub run: Option<Run>,
     /// An answer to a button, shown until something changes.
@@ -25,7 +27,7 @@ impl Drawing {
     /// `like` is the form of a drawing before it: the same machine has the same sheets.
     pub fn new(unit: Unit, like: Option<&Form>) -> Self {
         let form = like.filter(|form| form.unit == unit).map_or_else(|| Form::new(unit), Form::for_another);
-        Self { form, rows: Vec::new(), run: None, said: None }
+        Self { form, rows: Vec::new(), selected: Vec::new(), run: None, said: None }
     }
 
     /// Takes the drawing's unit, if it is another now. A person's own answer for a drawing without one stays.
@@ -49,7 +51,7 @@ impl Drawing {
             Some(run.text(false))
         } else if let Some(open) = self.form.open(&self.rows) {
             said.get_or_insert_with(|| format!("{open}, then press Nest."));
-            self.form.question(&self.rows).map(str::to_owned)
+            self.form.first_help(&self.rows)
         } else {
             None
         };
@@ -176,7 +178,8 @@ mod tests {
         assert_eq!(drawing.text(), panel::SELECT);
         drawing.rows = vec![Row { layer: "CUT".into(), selected: true }];
         assert_eq!(drawing.text(), "Choose what layer CUT is, then press Nest.");
-        drawing.form.roles.insert("CUT".into(), nest::Role::Cut);
+        let cut = drawing.rows[0].clone();
+        drawing.form.choose(&cut, nest::Role::Cut);
         assert_eq!(drawing.text(), "Check the layers, then press Nest.");
         drawing.run = Some(run(1));
         drawing.said = Some("Still searching.".into());
@@ -197,13 +200,16 @@ mod tests {
         drawing.run.as_mut().unwrap().settings = drawing.form.settings(&drawing.rows).unwrap();
         assert!(drawing.text().starts_with("2 parts, 3 holes. Nothing fits the sheet"));
         // Every role counts, also from Mark to Leave out, and so does a layer that is new in the selection.
-        drawing.form.roles.insert("CUT".into(), nest::Role::Mark);
+        drawing.form.choose(&cut, nest::Role::Mark);
         drawing.run.as_mut().unwrap().settings = drawing.form.settings(&drawing.rows).unwrap();
         assert_ne!(drawing.text(), CHANGED);
-        drawing.form.roles.insert("CUT".into(), nest::Role::LeaveOut);
+        drawing.form.choose(&cut, nest::Role::LeaveOut);
         assert_eq!(drawing.text(), CHANGED);
-        drawing.form.roles = [("CUT".into(), nest::Role::Mark), ("SINKS".into(), nest::Role::Mark)].into();
-        drawing.rows.push(Row { layer: "SINKS".into(), selected: true });
+        let sinks = Row { layer: "SINKS".into(), selected: true };
+        for row in [&cut, &sinks] {
+            drawing.form.choose(row, nest::Role::Mark);
+        }
+        drawing.rows.push(sinks);
         assert_eq!(drawing.text(), CHANGED);
         // Nothing selected any more: the nest is still what it was.
         drawing.rows.clear();
@@ -215,9 +221,10 @@ mod tests {
         let mm = Unit::of(Some(4.0), None);
         let mut form = Form::new(mm);
         (form.width, form.copies) = (3000.0, 12.0);
-        form.roles.insert("CUT".into(), nest::Role::Mark);
+        let cut = Row { layer: "CUT".into(), selected: false };
+        form.choose(&cut, nest::Role::LeaveOut);
         let next = Drawing::new(mm, Some(&form)).form;
-        assert_eq!((next.width, next.copies, next.roles.len()), (3000.0, 1.0, 0));
+        assert_eq!((next.width, next.copies, next.list(&[cut]).len()), (3000.0, 1.0, 0));
         assert_eq!(Drawing::new(Unit::of(Some(1.0), None), Some(&form)).form.width, 48.0);
     }
 }

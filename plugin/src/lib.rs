@@ -8,7 +8,6 @@ mod run;
 mod state;
 mod write;
 
-use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -95,9 +94,8 @@ fn survey(host: &mut dyn HostApi, state: &mut State, tab: u64) -> Result<(Vec<Dr
     let drawing = state.drawings.entry(tab).or_insert_with(|| Drawing::new(unit, last));
     drawing.take_unit(unit);
     drawing.rows = panel::rows(&objects);
-    // From the selection alone, as when it is made: the roles are those that the panel has shown.
-    let selected: Vec<Object> = objects.iter().filter(|object| object.selected).cloned().collect();
-    drawing.form.guess(&selected, nest::proposals(&selected));
+    drawing.form.look(&objects);
+    drawing.selected = selected;
     Ok((originals, objects))
 }
 
@@ -156,21 +154,26 @@ impl Nestbolt {
         tab: u64,
         form: Result<(), String>,
     ) -> Result<Option<String>, Refusal> {
-        let mut listed = BTreeSet::new();
+        let mut listed = Default::default();
         if let Some(drawing) = state.drawings.get_mut(&tab) {
             // Whatever comes now, the layout of an earlier press is not the answer to this one.
             drawing.run = None;
-            listed.extend(drawing.rows.iter().filter(|row| row.selected).map(|row| row.layer.clone()));
+            listed = drawing.form.list(&drawing.rows);
         }
         form?;
         let (originals, mut objects) = survey(host, state, tab).map_err(unread)?;
         let number = state.runs + 1;
         let drawing = state.drawings.get_mut(&tab).ok_or("The drawing is gone.")?;
-        let selected = || drawing.rows.iter().filter(|row| row.selected).map(|row| row.layer.as_str());
-        if selected().next().is_none() {
+        if !drawing.rows.iter().any(|row| row.selected) {
             return Err(format!("Nothing is selected in model space. {}", panel::SELECT).into());
         }
-        let new: Vec<&str> = selected().filter(|layer| !listed.contains(*layer)).collect();
+        // Nothing is nested as something that the person has not seen in the panel.
+        let list = drawing.form.list(&drawing.rows);
+        let new: Vec<String> = list
+            .iter()
+            .filter(|(layer, role)| **role != panel::CHOOSE && listed.get(*layer) != Some(*role))
+            .map(|(layer, role)| format!("{layer} ({role})"))
+            .collect();
         if !new.is_empty() {
             let new = new.join(", ");
             host.toggle_panel(panel::ID, Some(true));
@@ -217,8 +220,8 @@ impl Nestbolt {
 
     /// NEST_PLACE: draws the layout beside everything else, as one step for UNDO.
     fn place(host: &mut dyn HostApi, state: &mut State, tab: u64) -> Result<Option<String>, Refusal> {
-        let run = state.drawings.get_mut(&tab).and_then(|drawing| drawing.run.as_mut());
-        let run = run.ok_or("There is no nest of this drawing to place. Press Nest first.")?;
+        let (form, run) = state.drawings.get_mut(&tab).map(|drawing| (&drawing.form, drawing.run.as_mut())).unzip();
+        let run = run.flatten().ok_or("There is no nest of this drawing to place. Press Nest first.")?;
         if !run.over() {
             return Err("Still searching. Wait, or press Stop to keep the best layout so far.".into());
         }
@@ -245,10 +248,19 @@ impl Nestbolt {
             let nested: Vec<String> =
                 run.objects.iter().filter(|object| object.selected).map(|object| object.handle.clone()).collect();
             let objects = read::objects(&mut reader, &now, &nested).map_err(again)?;
+            let not_placed =
+                |reason: &str| format!("Not placed: the drawing changed since.\n{reason}\nThen press Nest again.");
+            // What the person has said of a layer was not about an outline that is new on it.
+            let asked = form.cloned().and_then(|mut form| {
+                form.look(&objects);
+                form.first_help(&panel::rows(&objects))
+            });
+            if let Some(asked) = asked {
+                return Err(not_placed(&asked).into());
+            }
             if let Err(notices) = nest::prepare(&objects, &run.settings) {
-                let reasons = run::reasons(&notices, panel::REASONS);
-                let text = format!("Not placed: the drawing changed since.\n{reasons}\nThen press Nest again.");
-                return Err(Refusal { text, handles: run::handles(&notices) });
+                let first = notices.first().map_or("", |notice| &notice.text);
+                return Err(Refusal { text: not_placed(first), handles: run::handles(&notices) });
             }
         }
         let (right, others) = place::right_of(&now);
@@ -290,15 +302,15 @@ impl Nestbolt {
         drop(state);
         // Asked with the state unlocked: the answers may wait until the drawing is in front.
         let unit = unit(host);
-        let selected = (!known).then(|| {
+        let read = (!known).then(|| {
             let selected = selection(host);
-            selected_objects(host, &selected).unwrap_or_default()
+            (selected_objects(host, &selected).unwrap_or_default(), selected)
         });
         let mut state = self.shared.lock();
-        if let Some(selected) = selected {
+        if let Some((objects, selected)) = read {
             let mut drawing = Drawing::new(unit, state.last.as_ref());
-            drawing.form.guess(&selected, nest::proposals(&selected));
-            drawing.rows = panel::rows(&selected);
+            drawing.form.look(&objects);
+            (drawing.rows, drawing.selected) = (panel::rows(&objects), selected);
             state.drawings.insert(tab, drawing);
         } else if let Some(drawing) = state.drawings.get_mut(&tab) {
             drawing.take_unit(unit);
@@ -312,13 +324,14 @@ impl Nestbolt {
             return;
         }
         let selected = selection(host);
-        // Changed again since: that is told, too.
-        if selected.len() as u64 != count {
+        // Nest may have been quicker, and it has looked at more. A selection changed again since is told, too.
+        let known = self.shared.lock().drawings.get(&tab).is_some_and(|drawing| drawing.selected == selected);
+        if known || selected.len() as u64 != count {
             return;
         }
         let Ok(objects) = selected_objects(host, &selected) else { return };
         let unit = unit(host);
-        let (mut rows, proposed) = (panel::rows(&objects), nest::proposals(&objects));
+        let mut rows = panel::rows(&objects);
         let Some(sender) = host.plugin_request_sender() else { return };
         let mut state = self.shared.lock();
         let Some(drawing) = state.drawings.get_mut(&tab) else { return };
@@ -327,8 +340,8 @@ impl Nestbolt {
         let others: Vec<Row> = others.cloned().collect();
         rows.extend(others);
         drawing.take_unit(unit);
-        drawing.form.guess(&objects, proposed);
-        (drawing.rows, drawing.said) = (rows, None);
+        drawing.form.look(&objects);
+        (drawing.rows, drawing.selected, drawing.said) = (rows, selected, None);
         state.show(&*sender, tab);
     }
 
@@ -342,7 +355,7 @@ impl Nestbolt {
         let (before, asked) = (drawing.form.clone(), drawing.form.open(&drawing.rows));
         // A number half typed is asked for when it is needed.
         let _ = drawing.form.take(&panel, &drawing.rows);
-        drawing.form.touched(control);
+        drawing.form.touched(control, &drawing.rows);
         if drawing.form == before {
             return;
         }

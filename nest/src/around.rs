@@ -32,7 +32,7 @@ impl Drawing<'_> {
         }
         let mut guesses = guesses(self.objects);
         let layers: BTreeSet<&String> = missing.iter().map(|&i| &self.objects[i].layer).collect();
-        let ask = |layer: &String| match guesses.remove(layer) {
+        let ask = |layer: &String| match guesses.remove(layer).map(|g| g.role) {
             Some(Err(doubt)) => (doubt.size, self.about(&doubt.objects, doubt.text)),
             _ => {
                 let on_it: Vec<usize> = (missing.iter().copied())
@@ -154,16 +154,29 @@ impl Drawing<'_> {
             rims.extend(boxes);
             rims
         };
+        // Each layer by itself too: an older line of another one may end on an outline's joint.
+        let on_layer = |layer: &str| rims_of(&|i| self.objects[i].layer == layer);
+        let left = (self.settings.roles.iter()).filter(|(_, role)| **role == Role::LeaveOut);
+        let left: BTreeMap<&str, Vec<Rim>> = left
+            .map(|(layer, _)| (layer.as_str(), on_layer(layer)))
+            .collect();
         let mut around: Vec<(Rim, Vec<usize>)> = vec![];
-        for left in [false, true] {
-            let stays =
-                |i: usize| left_out(i) == left && !needed.contains(&i) && !twice.contains_key(&i);
-            let rims = rims_of(&stays);
+        for is_left in [false, true] {
+            let stays = |i: usize| {
+                left_out(i) == is_left && !needed.contains(&i) && !twice.contains_key(&i)
+            };
+            let mut rims = rims_of(&stays);
+            if is_left {
+                let own = left.values().flatten().cloned();
+                rims.extend(own);
+                rims.sort_by(|a, b| a.objects.cmp(&b.objects));
+                rims.dedup_by(|a, b| a.objects == b.objects);
+            }
             let mut held: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
             for (p, part) in found.iter().enumerate() {
                 let holds = |r: &usize| rims[*r].holds(&part.outer.ring, part.outer.bounds, band);
                 let mut round: Vec<usize> = (0..rims.len()).filter(holds).collect();
-                if !left {
+                if !is_left {
                     // Only the outermost: with that put right the others are seen in another light.
                     let wide = |a: &usize, b: &usize| rims[*a].width().total_cmp(&rims[*b].width());
                     round = round.into_iter().max_by(wide).into_iter().collect();
@@ -174,11 +187,36 @@ impl Drawing<'_> {
             }
             around.extend(held.into_iter().map(|(r, parts)| (rims[r].clone(), parts)));
         }
-        if around.is_empty() {
-            return Ok(vec![]);
-        }
         needed.extend(inside);
-        let mut wrong = self.half_left_out(found, &around, &rims_of(&|_| true), band);
+        let in_a_part = |rim: &&Rim| {
+            let near = |f: &&Found| !apart(f.outer.bounds, rim.bounds, band);
+            let path = closed_path(&rim.ring);
+            let mut near = found.iter().filter(near);
+            near.any(|f| lies(&path, &f.outer.ring, band).inside)
+        };
+        // What the layers that are left out have inside parts.
+        let mut behind: BTreeMap<&str, Vec<&Rim>> = (left.iter())
+            .map(|(layer, rims)| (*layer, rims.iter().filter(in_a_part).collect()))
+            .collect();
+        // An outline on several of them counts for one.
+        let together = rims_of(&left_out);
+        let alone: BTreeSet<usize> = left
+            .values()
+            .flatten()
+            .flat_map(|r| r.objects.clone())
+            .collect();
+        let is_new = |r: &&Rim| !r.objects.iter().any(|i| alone.contains(i));
+        for rim in together.iter().filter(is_new).filter(in_a_part) {
+            let layer = self.objects[rim.objects[0]].layer.as_str();
+            behind.entry(layer).or_default().push(rim);
+        }
+        let mut wrong = vec![];
+        if !around.is_empty() {
+            let mut all = rims_of(&|_| true);
+            let layers: BTreeSet<&String> = self.objects.iter().map(|o| &o.layer).collect();
+            all.extend(layers.into_iter().flat_map(|l| on_layer(l)));
+            wrong = self.half_left_out(&around, &behind, &all, band);
+        }
         let (mut asked, mut said) = (Grouped::new(), Grouped::new());
         for (rim, parts) in around {
             let first = rim.objects[0];
@@ -251,67 +289,68 @@ impl Drawing<'_> {
             objects.sort_unstable();
             self.about(&objects, format!("{} {what}", lie(&parts)))
         };
-        Ok(said.into_iter().map(say).collect())
+        let stay = |(layer, rims): (&str, Vec<&Rim>)| {
+            let objects: Vec<usize> = rims.iter().flat_map(|r| r.objects.clone()).collect();
+            let text = match rims.len() {
+                1 => format!("1 outline inside your parts is left out (layer {layer})."),
+                n => format!("{n} outlines inside your parts are left out (layer {layer})."),
+            };
+            self.about(&objects, text)
+        };
+        let behind = behind.into_iter().filter(|(_, rims)| !rims.is_empty());
+        Ok(said.into_iter().map(say).chain(behind.map(stay)).collect())
     }
 
     /// A layer may be left out for the sake of the drawing's frame, and then for nothing else: what
     /// goes round parts must be the outermost of all, and no outline of the layer may lie in a part.
     fn half_left_out(
         &self,
-        found: &[Found],
         around: &[(Rim, Vec<usize>)],
+        behind: &BTreeMap<&str, Vec<&Rim>>,
         all: &[Rim],
         band: f64,
     ) -> Vec<Notice> {
-        let layer_of = |r: &Rim| &self.objects[r.objects[0]].layer;
         let left_out = |r: &&Rim| self.role(r.objects[0]) == Some(Role::LeaveOut);
-        let mut layers: BTreeMap<&String, Vec<&Rim>> = BTreeMap::new();
+        let mut layers: BTreeMap<&str, Vec<&Rim>> = BTreeMap::new();
         for rim in around.iter().map(|(r, _)| r).filter(left_out) {
-            layers.entry(layer_of(rim)).or_default().push(rim);
+            let layer = self.objects[rim.objects[0]].layer.as_str();
+            layers.entry(layer).or_default().push(rim);
         }
         let is_inner = |rim: &Rim| {
-            let wider = all.iter().filter(|o| o.width() > rim.width());
-            wider
-                .into_iter()
-                .any(|o| o.holds(&rim.ring, rim.bounds, band))
+            let mut wider = all.iter().filter(|o| o.width() > rim.width());
+            wider.any(|o| o.holds(&rim.ring, rim.bounds, band))
         };
-        let in_a_part = |rim: &&Rim| {
-            let near = found
-                .iter()
-                .filter(|f| !apart(f.outer.bounds, rim.bounds, band));
-            near.into_iter()
-                .any(|f| lies(&closed_path(&rim.ring), &f.outer.ring, band).inside)
-        };
-        let check = |(layer, round): (&String, Vec<&Rim>)| {
+        let check = |(layer, round): (&str, Vec<&Rim>)| {
             let (inner, frame): (Vec<&Rim>, Vec<&Rim>) =
                 round.into_iter().partition(|r| is_inner(r));
-            let own = all.iter().filter(|r| layer_of(r) == layer);
-            let holes: Vec<&Rim> = own.filter(in_a_part).collect();
+            let holes = &behind[layer][..];
             let count = inner.len() + holes.len();
             if count == 0 {
                 return None;
             }
             let more = if count == 1 { "" } else { "s" };
-            let text = if frame.is_empty() {
-                format!(
+            // One line alone round everything may be the inner one of a frame.
+            let single = inner.len() == 1 && holes.is_empty();
+            let text = match (frame.is_empty(), single) {
+                (true, true) => format!(
+                    "Layer {layer} is left out, but another outline goes round the one on it. A plate: set {layer} to Cut. The drawing's frame: erase the outline round it."
+                ),
+                (true, false) => format!(
                     "Layer {layer} is left out and holds {count} outline{more} of your parts. Set {layer} to Cut."
-                )
-            } else {
-                // Of a frame of two lines the inner one looks like a plate.
-                let double = if inner.len() == 1 && holes.is_empty() {
-                    " If it is a frame of two lines: erase the inner one."
-                } else {
-                    ""
-                };
-                format!(
-                    "Layer {layer} holds the frame and also {count} outline{more} of your parts. Move the frame to a layer of its own, leave out that one, and set {layer} to Cut.{double}"
-                )
+                ),
+                (false, single) => {
+                    let double = if single {
+                        " If it is a frame of two lines: erase the inner one."
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "Layer {layer} holds the frame and also {count} outline{more} of your parts. Move the frame to a layer of its own, leave out that one, and set {layer} to Cut.{double}"
+                    )
+                }
             };
-            let mut objects: Vec<usize> = inner
-                .iter()
-                .chain(&holes)
-                .flat_map(|r| r.objects.clone())
-                .collect();
+            let outlines = inner.iter().chain(holes);
+            let mut objects: Vec<usize> = outlines.flat_map(|r| r.objects.clone()).collect();
             objects.sort_unstable();
             objects.dedup();
             Some(self.about(&objects, text))

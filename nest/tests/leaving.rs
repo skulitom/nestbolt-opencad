@@ -96,10 +96,6 @@ fn only_the_outermost_outline_may_be_left_out() {
     double.push(rect("T", "FRAME", [300.0, 5.0], 115.0, 40.0));
     double.push(text("T1", "FRAME", [310.0, 20.0]));
     assert_eq!(parts_of(&double, &s).unwrap(), WHOLE);
-    // A layer that has no outline round parts is the person's own affair.
-    let drill = settings(&[("0", Role::Cut), ("HOLES", Role::LeaveOut)]);
-    let plate = &framed(["0", "0", "HOLES"])[1..];
-    assert_eq!(parts_of(plate, &drill).unwrap(), ["P0", "P1", "P2", "P3"]);
 }
 
 #[test]
@@ -253,14 +249,159 @@ fn a_refusal_is_short_and_begins_with_what_helps() {
 }
 
 #[test]
+fn holes_that_stay_behind_are_counted_in_words() {
+    // Nothing goes round the plates on 0, selected or not: that is the person's own affair, but said.
+    let mut plates = framed(["0", "CUT", "0"])[1..].to_vec();
+    let s = settings(&[("0", Role::LeaveOut), ("CUT", Role::Cut)]);
+    for selected in [true, false] {
+        for o in plates.iter_mut().filter(|o| o.layer == "0") {
+            o.selected = selected;
+        }
+        let p = prepare(&plates, &s).unwrap_or_else(|n| panic!("{n:?}"));
+        let says = "4 outlines inside your parts are left out (layer 0).";
+        assert!(p.understood.ends_with(says), "{}", p.understood);
+        assert_eq!(p.warnings.len(), 1);
+        assert_eq!(p.warnings[0].text, says);
+        assert_eq!(p.warnings[0].handles, ["H0", "H1", "H2", "H3"]);
+    }
+    let p = prepare(&plates[..2], &s).unwrap_or_else(|n| panic!("{n:?}"));
+    assert!(
+        p.understood
+            .ends_with("1 outline inside your parts is left out (layer 0).")
+    );
+    // What lies beside them is not in them.
+    let beside = [&plates[..1], &[circle("X", "0", [900.0, 0.0], 9.0)]].concat();
+    let p = prepare(&beside, &s).unwrap_or_else(|n| panic!("{n:?}"));
+    assert_eq!(
+        p.understood,
+        "1 part, 0 holes, 0 marks. Largest part 80 x 100 mm with 0 holes."
+    );
+}
+
+#[test]
+fn a_line_that_ends_on_a_hole_does_not_hide_it() {
+    // An older centre line of another layer ends where the hole's two arcs meet.
+    let objects = [
+        line("C", "CENTER", [60.0, 90.0], [30.0, 90.0]),
+        rect("F", "0", [0.0, 0.0], 420.0, 297.0),
+        rect("P", "CUT", [10.0, 60.0], 80.0, 100.0),
+        arc("A1", "0", [45.0, 90.0], 15.0, 0.0, 180.0),
+        arc("A2", "0", [45.0, 90.0], 15.0, 180.0, 360.0),
+    ];
+    let roles = [("0", Role::LeaveOut), ("CUT", Role::Cut)];
+    for center in [Role::Mark, Role::LeaveOut] {
+        let mut s = settings(&roles);
+        s.roles.insert("CENTER".into(), center);
+        let says = "Layer 0 holds the frame and also 1 outline of your parts.";
+        stops(&objects, &s, says, &["A1", "A2"]);
+        // Without the frame it is left behind, and said.
+        let p = prepare(&[&objects[..1], &objects[2..]].concat(), &s);
+        let p = p.unwrap_or_else(|n| panic!("{n:?}"));
+        assert!(
+            p.understood
+                .ends_with("1 outline inside your parts is left out (layer 0).")
+        );
+    }
+}
+
+#[test]
+fn a_frame_in_the_papers_edge_is_not_called_a_plate() {
+    let mut two = framed(["FRAME", "CUT", "CUT"]);
+    two.push(rect("E", "PAPER", [-10.0, -10.0], 440.0, 317.0));
+    let left = Role::LeaveOut;
+    let s = settings(&[("PAPER", left), ("FRAME", left), ("CUT", Role::Cut)]);
+    let n = stops(
+        &two,
+        &s,
+        "The drawing's frame: erase the outline round it.",
+        &["F"],
+    );
+    assert!(n.text.len() <= 175, "{n:?}");
+    two.pop();
+    assert_eq!(parts_of(&two, &s).unwrap(), WHOLE);
+}
+
+#[test]
+fn a_proposal_names_the_outlines_that_an_answer_is_about() {
+    let about = |objects: &[Object]| -> Vec<(String, String)> {
+        let all = proposals(objects).into_iter();
+        all.map(|(l, p)| (l, p.outlines.join(" "))).collect()
+    };
+    let is = |found: Vec<(String, String)>, expected: &[(&str, &str)]| {
+        let found: Vec<(&str, &str)> = found
+            .iter()
+            .map(|(l, o)| (l.as_str(), o.as_str()))
+            .collect();
+        assert_eq!(found, expected);
+    };
+    // A legend's box beside a plate has nothing to do with it.
+    let legend = [
+        rect("L", "0", [900.0, 0.0], 50.0, 50.0),
+        rect("P", "CUT", [0.0, 0.0], 80.0, 100.0),
+    ];
+    is(about(&legend), &[("0", ""), ("CUT", "")]);
+    // The frame and the holes of a layer that is not selected.
+    let mut objects = framed(["0", "CUT", "0"]);
+    objects.truncate(3);
+    let outlines = [("0", "F H0"), ("CUT", "P0")];
+    is(about(&objects), &outlines);
+    for o in objects.iter_mut().filter(|o| o.layer == "0") {
+        o.selected = false;
+    }
+    is(about(&objects), &outlines);
+    // It changes no guess, and gets none of its own.
+    let all = proposals(&objects);
+    assert_eq!(
+        (&all["0"].role, &all["CUT"].role),
+        (&Ok(Role::Mark), &Ok(Role::Cut))
+    );
+    assert_eq!(guess_roles(&objects).keys().collect::<Vec<_>>(), ["CUT"]);
+    // With only the holes of a layer, on one layer, and as loose lines.
+    is(about(&objects[1..]), &[("0", "H0"), ("CUT", "P0")]);
+    is(about(&framed(["0", "0", "0"])[1..3]), &[("0", "P0 H0")]);
+    let arcs = [
+        rect("P", "CUT", [0.0, 0.0], 80.0, 100.0),
+        arc("A1", "0", [40.0, 50.0], 15.0, 0.0, 180.0),
+        arc("A2", "0", [40.0, 50.0], 15.0, 180.0, 360.0),
+    ];
+    is(about(&arcs), &[("0", "A1 A2"), ("CUT", "P")]);
+    // One arc on a layer of its own, a hole that is a block, and one of an earlier nest.
+    let mut odd = arcs.to_vec();
+    odd[2].layer = "OTHER".into();
+    let block = unsupported("block", Some([5.0, 5.0, 9.0, 9.0]), true);
+    odd.push(unselected(object("B", "BLOCKS", block)));
+    odd.push(circle("N", "NEST_CUT", [60.0, 10.0], 4.0));
+    let all = [
+        ("0", "A1"),
+        ("BLOCKS", "B"),
+        ("CUT", "P"),
+        ("NEST_CUT", "N"),
+        ("OTHER", "A2"),
+    ];
+    is(about(&odd), &all);
+    assert!(!guess_roles(&odd).contains_key("NEST_CUT"));
+    // Left out together they are one outline that stays behind.
+    let s = settings(&[
+        ("CUT", Role::Cut),
+        ("0", Role::LeaveOut),
+        ("OTHER", Role::LeaveOut),
+    ]);
+    let p = prepare(&odd[..3], &s).unwrap_or_else(|n| panic!("{n:?}"));
+    assert!(
+        p.understood
+            .ends_with("1 outline inside your parts is left out (layer 0).")
+    );
+}
+
+#[test]
 fn the_panel_gets_the_question_for_each_layer() {
     let objects = framed(["0", "CUT", "0"]);
     let mut all = objects.clone();
     all.push(text("N", "TEXT", [0.0, -9.0]));
     let asked = proposals(&all);
     assert_eq!(asked.keys().collect::<Vec<_>>(), ["0", "CUT", "TEXT"]);
-    assert_eq!(asked["TEXT"], Ok(Role::Mark));
-    let frame = asked["0"].clone().unwrap_err();
+    assert_eq!(asked["TEXT"].role, Ok(Role::Mark));
+    let frame = asked["0"].role.clone().unwrap_err();
     assert_eq!(frame.outlines, ["F"]);
     assert_eq!(frame.reason, "Goes round 4 others.");
     assert!(
@@ -268,9 +409,9 @@ fn the_panel_gets_the_question_for_each_layer() {
             .text
             .starts_with("The outline on layer 0 goes round 4 others. Only the drawing's frame")
     );
-    let plates = asked["CUT"].clone().unwrap_err();
+    let plates = asked["CUT"].role.clone().unwrap_err();
     assert_eq!(plates.outlines, ["P0", "P1", "P2", "P3"]);
-    assert_eq!(plates.reason, "Go round 4 others.");
+    assert_eq!(plates.reason, "They go round 4 others.");
     // The refusal says the same.
     let notices = parts_of(&all, &settings(&[])).unwrap_err();
     assert_eq!(notices[0].text, frame.text);
