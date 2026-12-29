@@ -17,6 +17,12 @@ READY = "Check the layers, then press Nest."
 CHANGED = "The panel has changed. Press Nest."
 
 
+def layer_key(name):
+    """A layer's name as the program compares it: letter by letter, and no other letter becomes an ASCII one."""
+    upper = lambda c: c.upper() if len(c.upper()) == 1 and (c.isascii() or not c.upper().isascii()) else c
+    return "".join(map(upper, name))
+
+
 def drawing(path):
     """Two parts: a plate with a half-round end, a hole and a mark, and a frame of loose lines with an oval hole."""
     doc = ezdxf.new("R2010")
@@ -327,7 +333,7 @@ class Checks:
             self.place()
             entities = program.must(program.ask("query", limit=100))["entities"]
             layers = {entity["handle"]: entity["layer"] for entity in entities}
-            pairs = {(layers[o["original"]], layers[o["new"]].upper()) for o in json.loads(self.trace.read_text())["objects"]}
+            pairs = {(layers[o["original"]], layer_key(layers[o["new"]])) for o in json.loads(self.trace.read_text())["objects"]}
             return sorted(pairs)
         self.own("alike", four, alike)
         pairs = placed()
@@ -340,6 +346,14 @@ class Checks:
         program.command("NEST")
         again = placed()
         self.say("and to the same ones after the file was opened again", again == pairs, again)
+
+        for cut, mark in ("MASS", "Ma\u00df"), ("PART", "PART "):
+            def engraved(doc):
+                model = doc.modelspace()
+                return [self.outline(model, cut), model.add_line((20, 30), (80, 30), dxfattribs={"layer": mark})]
+            self.own("engraved", (cut, mark), engraved)
+            pairs = placed()
+            self.say(f"nor do {cut!r} and {mark!r}, which the program keeps apart", len({new for _, new in pairs}) == 2, pairs)
 
         self.own("alike", four, alike)
         for plate in self.plain:

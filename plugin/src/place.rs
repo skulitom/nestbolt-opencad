@@ -28,9 +28,17 @@ pub fn changed(
 /// The beginning of a new layer's description; its original's name follows.
 const COPIES_OF: &str = "Copies of ";
 
-/// As the program compares the names of layers.
+/// As the program compares the names of layers: letter by letter, and no other letter becomes an ASCII one. `ß` is not
+/// `SS`, and a blank at the end counts.
 fn key(layer: &str) -> String {
-    layer.to_uppercase()
+    let upper = |c: char| {
+        let mut upper = c.to_uppercase();
+        match (upper.next(), upper.next()) {
+            (Some(one), None) if c.is_ascii() || !one.is_ascii() => one,
+            _ => c,
+        }
+    };
+    layer.chars().map(upper).collect()
 }
 
 /// The names of the layers on the sheets, by the `key` of the originals' layers. No two of these share one, nor does one
@@ -40,10 +48,11 @@ pub struct Names(BTreeMap<String, String>);
 impl Names {
     fn new<'a>(used: impl Iterator<Item = &'a str>, layers: &[LayerDef]) -> Self {
         // A layer of an attached drawing has a `|` in its name, which a new one can't have, and parts on a layer called
-        // "Sheet" don't go to the layer of the sheets' edges.
+        // "Sheet" don't go to the layer of the sheets' edges. The program trims the name of a new one.
         let usual = |layer: &str| {
             let name = format!("{}{}", read::OWN_LAYERS, layer.replace('|', "_"));
-            if key(&name) == SHEET_LAYER { format!("{name}_LAYER") } else { name }
+            let name = name.trim_end();
+            if key(name) == SHEET_LAYER { format!("{name}_LAYER") } else { name.to_owned() }
         };
         let is_plain = |layer: &str| usual(layer).strip_prefix(read::OWN_LAYERS) == Some(layer);
         let mut used: Vec<&str> = used.collect();
@@ -406,6 +415,14 @@ mod tests {
         assert_eq!(names(&["Sheet", "SHEET_LAYER"], &[]), ["NEST_Sheet_LAYER_2", "NEST_SHEET_LAYER"]);
         assert_eq!(names(&["xref|CUT", "XREF_cut", "Cut", "CUT"], &[])[..2], ["NEST_xref_CUT_2", "NEST_XREF_cut"]);
         assert_eq!(names(&["Cut", "CUT"], &[]), ["NEST_Cut"; 2], "one layer, spelled in two ways");
+        assert_eq!(names(&["ölçü", "ÖLÇÜ"], &[]), ["NEST_ölçü"; 2]);
+        // The program keeps these apart.
+        for pair in [["MASS", "Maß"], ["YAZI", "YAZı"], ["FIN", "ﬁn"], ["K", "\u{212a}"]] {
+            assert_eq!(names(&pair, &[]), pair.map(|layer| format!("NEST_{layer}")));
+        }
+        assert_eq!(names(&["PART ", "PART", "SHEET "], &[]), ["NEST_PART_2", "NEST_PART", "NEST_SHEET_LAYER"]);
+        assert_eq!(names(&["PART "], &[("NEST_PART", "Copies of PART")]), ["NEST_PART_2"]);
+        assert_eq!(names(&["Maß"], &[("NEST_MASS", "Copies of MASS")]), ["NEST_Maß"]);
         // One that is there is the same layer's again, or it is another's.
         let there =
             [("nest_xref_cut", "Copies of XREF|cut"), ("NEST_CUT", ""), ("NEST_SHEET_LAYER", "Copies of Sheet")];
