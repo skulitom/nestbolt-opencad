@@ -52,7 +52,7 @@ Check the outlines in your cutting software before you cut.
 
 ## Which versions
 
-Made for Open CAD Studio v2026.53. Older versions refuse it. It is meant to keep working in later ones, but no later one is out yet to try it in. Tried on Windows only. The Linux and macOS files are built but nobody has started them yet.
+Made for Open CAD Studio v2026.53. Older versions refuse it. It is meant to keep working in later ones, but no later one is out yet to try it in. Tried on Windows only. A workflow for Linux and macOS files is there, but it has not been run yet.
 
 ## Build and test
 
