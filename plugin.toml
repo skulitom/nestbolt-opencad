@@ -1,0 +1,16 @@
+[plugin]
+id = "skulitom.nestbolt"
+name = "Nestbolt"
+version = "0.1.0"
+description = "Nests the selected parts on sheets for cutting, and checks every layout"
+author = "skulitom"
+license = "GPL-3.0-only"
+repository = "skulitom/nestbolt-opencad"
+
+[opencad]
+api_version = 108
+# No type of the program's drawing library is exchanged, so the plugin fits every later release too.
+wire_schema = "none"
+ribbon_order = 60
+command_prefixes = ["NEST"]
+xdata_apps = []

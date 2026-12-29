@@ -1,0 +1,4 @@
+crates/core and crates/validator of Nestbolt v0.6.3 (MIT), unchanged, from the release's nestbolt-v0.6.3-source.tar.gz
+SHA-256 27059a272d2a7ec7156408235429c7e88eb773c7a26a131f7c35d28b2201a074
+https://github.com/skulitom/Nestbolt/releases/tag/v0.6.3
+Only Cargo.toml's member lists were shortened. Copied because a Git dependency on Nestbolt downloads its whole history.

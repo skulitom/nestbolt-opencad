@@ -1,0 +1,20 @@
+[package]
+name = "nestbolt-opencad"
+description = "Nests the selected parts on sheets for cutting, and checks every layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+name = "nestbolt_opencad"
+crate-type = ["cdylib"]
+
+[dependencies]
+nest = { package = "nestbolt-opencad-nest", path = "../nest" }
+# Pinned to the release the plugin is made for: a newer API number would be refused by it.
+ocs_plugin_api = { git = "https://github.com/HakanSeven12/OpenCADStudio", tag = "v2026.53", features = ["host"] }
+serde = "1"
+serde_json = "1"

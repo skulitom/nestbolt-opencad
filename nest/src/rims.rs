@@ -1,0 +1,211 @@
+//! Lines that go round something: closed ones, and ones that nearly close.
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use crate::shape::{Curve, JOIN, P, area, far, lies};
+
+/// Ends this far apart, in mm, may still be meant to meet.
+pub const GAPS: [f64; 4] = [JOIN, 0.1, 1.0, 5.0];
+
+#[derive(Clone)]
+pub struct Rim {
+    pub objects: Vec<usize>,
+    pub ring: Vec<P>,
+    pub bounds: [f64; 4],
+}
+
+impl Rim {
+    fn new(mut objects: Vec<usize>, ring: Vec<P>) -> Self {
+        objects.sort_unstable();
+        Self {
+            objects,
+            bounds: nestbolt_core::curves::bounds(&ring),
+            ring,
+        }
+    }
+
+    /// Something that can't be read, by the box round it.
+    pub fn of_box(object: usize, [x0, y0, x1, y1]: [f64; 4]) -> Self {
+        Self::new(vec![object], vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+    }
+
+    pub fn holds(&self, ring: &[P], bounds: [f64; 4], band: f64) -> bool {
+        let [x0, y0, x1, y1] = self.bounds;
+        let within = bounds[0] >= x0 - band
+            && bounds[1] >= y0 - band
+            && bounds[2] <= x1 + band
+            && bounds[3] <= y1 + band;
+        within && {
+            let l = lies(&closed_path(ring), &self.ring, band);
+            l.inside && !l.outside
+        }
+    }
+
+    pub fn width(&self) -> f64 {
+        let [x0, y0, x1, y1] = self.bounds;
+        far([x0, y0], [x1, y1])
+    }
+}
+
+pub fn closed_path(ring: &[P]) -> Vec<P> {
+    ring.iter().chain(ring.first()).copied().collect()
+}
+
+/// The number of the point that each point stands for, those `within` reach being one.
+pub fn joined(points: &[P], within: f64) -> Vec<usize> {
+    let cell = |p: P| p.map(|v| (v / within).floor() as i64);
+    let mut cells: HashMap<[i64; 2], Vec<usize>> = HashMap::new();
+    let mut of: Vec<usize> = (0..points.len()).collect();
+    for (i, &p) in points.iter().enumerate() {
+        let [x, y] = cell(p);
+        for (a, b) in (-1..=1).flat_map(|a| (-1..=1).map(move |b| (a, b))) {
+            let near = [x.wrapping_add(a), y.wrapping_add(b)];
+            for &j in cells.get(&near).into_iter().flatten() {
+                if far(points[j], p) <= within {
+                    let (a, b) = (root(&mut of, i), root(&mut of, j));
+                    of[a.max(b)] = a.min(b);
+                }
+            }
+        }
+        cells.entry([x, y]).or_default().push(i);
+    }
+    (0..points.len()).map(|i| root(&mut of, i)).collect()
+}
+
+pub fn root(of: &mut [usize], mut i: usize) -> usize {
+    while of[i] != i {
+        of[i] = of[of[i]];
+        i = of[i];
+    }
+    i
+}
+
+/// Open lines that lead from one to the next.
+pub struct Chains {
+    /// The point at each line's two ends.
+    pub ends: Vec<[usize; 2]>,
+    /// The lines that end at each point.
+    at: BTreeMap<usize, Vec<usize>>,
+    pub chains: Vec<Vec<usize>>,
+}
+
+pub fn chains(curves: &[&Curve], within: f64) -> Chains {
+    let points: Vec<P> = curves.iter().flat_map(|c| c.ends()).collect();
+    let point = joined(&points, within);
+    let ends: Vec<[usize; 2]> = point.chunks(2).map(|e| [e[0], e[1]]).collect();
+    let mut at: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut of: Vec<usize> = (0..points.len()).collect();
+    for (i, &[a, b]) in ends.iter().enumerate() {
+        at.entry(a).or_default().push(i);
+        at.entry(b).or_default().push(i);
+        let (a, b) = (root(&mut of, a), root(&mut of, b));
+        of[a.max(b)] = a.min(b);
+    }
+    let mut chains: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (i, e) in ends.iter().enumerate() {
+        chains.entry(root(&mut of, e[0])).or_default().push(i);
+    }
+    let chains = chains.into_values().collect();
+    Chains { ends, at, chains }
+}
+
+impl Chains {
+    /// How many ends meet at a point.
+    pub fn meeting(&self, point: usize) -> usize {
+        self.at[&point].len()
+    }
+
+    /// The points along a chain without forks, from one of its ends to the other.
+    fn walk(&self, chain: &[usize], curves: &[&Curve]) -> Vec<P> {
+        let points = chain.iter().flat_map(|&i| self.ends[i]);
+        let loose = points.into_iter().find(|&p| self.meeting(p) == 1);
+        let mut here = loose.unwrap_or(self.ends[chain[0]][0]);
+        let (mut path, mut done) = (vec![], BTreeSet::new());
+        while let Some(&i) = self.at[&here].iter().find(|i| !done.contains(*i)) {
+            done.insert(i);
+            let points = curves[i].points.iter().copied();
+            if self.ends[i][0] == here {
+                path.extend(points);
+                here = self.ends[i][1];
+            } else {
+                path.extend(points.rev());
+                here = self.ends[i][0];
+            }
+        }
+        path
+    }
+
+    /// The box round what is left of a net when its loose ends are taken off.
+    fn net(&self, chain: &[usize], curves: &[&Curve]) -> Option<Vec<P>> {
+        let mut left = chain.to_vec();
+        // The same line twice goes round nothing.
+        let mut straight = BTreeSet::new();
+        left.retain(|&i| {
+            let [a, b] = self.ends[i];
+            curves[i].points.len() > 2 || straight.insert((a.min(b), a.max(b)))
+        });
+        let mut meeting: BTreeMap<usize, usize> = BTreeMap::new();
+        for p in left.iter().flat_map(|&i| self.ends[i]) {
+            *meeting.entry(p).or_default() += 1;
+        }
+        loop {
+            let before = left.len();
+            left.retain(|&i| {
+                let stays = self.ends[i].iter().all(|p| meeting[p] > 1);
+                if !stays {
+                    let lose = |p| *meeting.entry(p).or_default() -= 1;
+                    self.ends[i].into_iter().for_each(lose);
+                }
+                stays
+            });
+            if left.len() == before {
+                break;
+            }
+        }
+        let points: Vec<P> = left
+            .iter()
+            .flat_map(|&i| curves[i].points.clone())
+            .collect();
+        let [x0, y0, x1, y1] = nestbolt_core::curves::bounds(&points);
+        (!points.is_empty()).then(|| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+    }
+}
+
+/// `gaps`: how far apart ends may be that are meant to meet, from fine to coarse. `open`: what
+/// share of its length may be missing from a line that still counts as going round.
+pub fn rims(curves: &[(usize, &Curve)], gaps: &[f64], open: f64) -> Vec<Rim> {
+    let (closed, mut left): (Vec<_>, Vec<_>) = curves
+        .iter()
+        .copied()
+        .filter(|(_, c)| c.points.len() > 1 && !c.is_dot())
+        .partition(|(_, c)| c.closed);
+    let mut found: Vec<Rim> = closed
+        .into_iter()
+        .map(|(i, c)| Rim::new(vec![i], c.points[1..].to_vec()))
+        .collect();
+    let passes = gaps.iter().map(|g| (*g, 0.0));
+    for (gap, share) in passes.chain(gaps.last().map(|g| (*g, open))) {
+        let shapes: Vec<&Curve> = left.iter().map(|(_, c)| *c).collect();
+        let lines = chains(&shapes, gap);
+        let mut taken = vec![false; left.len()];
+        for chain in &lines.chains {
+            let mut points = chain.iter().flat_map(|&i| lines.ends[i]);
+            let ring = if points.any(|p| lines.meeting(p) > 2) {
+                lines.net(chain, &shapes)
+            } else {
+                let path = lines.walk(chain, &shapes);
+                let length: f64 = path.windows(2).map(|w| far(w[0], w[1])).sum();
+                let missing = far(path[0], path[path.len() - 1]);
+                (missing <= gap.max(share * length)).then_some(path)
+            };
+            // A line there and back goes round nothing.
+            let Some(ring) = ring.filter(|r| r.len() > 2 && area(r) > gap * JOIN) else {
+                continue;
+            };
+            found.push(Rim::new(chain.iter().map(|&i| left[i].0).collect(), ring));
+            chain.iter().for_each(|&i| taken[i] = true);
+        }
+        let mut taken = taken.into_iter();
+        left.retain(|_| !taken.next().unwrap_or(false));
+    }
+    found
+}
