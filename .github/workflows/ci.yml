@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # On Windows, the one system where we have run the plugin.
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      # One set of flags for all steps, so that nothing is compiled twice.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - run: rustup show
+      # The engine in vendor/ stays as it was released, so it is neither formatted nor linted here.
+      - run: cargo fmt -p nestbolt-opencad -p nestbolt-opencad-nest --check
+      - run: cargo clippy --locked --no-deps -p nestbolt-opencad -p nestbolt-opencad-nest --all-targets -- -D warnings
+      - run: python tools/package.py
+      # The search is too slow for its own time limits without optimisation.
+      - run: cargo test --locked --release -p nestbolt-opencad -p nestbolt-opencad-nest
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows
+          path: target/dist/*
+          if-no-files-found: error

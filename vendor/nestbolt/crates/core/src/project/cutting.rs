@@ -1,0 +1,465 @@
+//! One preparation/report path for CLI, MCP, browser and standalone exports.
+use super::*;
+use nestbolt_validator::job::{Layout, Report};
+use std::collections::HashSet;
+
+/// What a search reports while it runs: its figures, and the layout on request.
+pub(super) type ProgressCallback<'a> =
+    dyn FnMut(&crate::sheets::Progress, &dyn Fn() -> Option<Layout>) + 'a;
+
+/// Hold the engine's shared helper threads, used for parts inside holes, to
+/// `threads`. Only the first call in a program counts.
+#[cfg(not(target_family = "wasm"))]
+pub fn limit_threads(threads: usize) {
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build_global();
+}
+
+/// Of searches that failed, the one that placed the most parts says how many
+/// fit; the first of equals.
+#[cfg(not(target_family = "wasm"))]
+fn fullest(failures: Vec<anyhow::Error>) -> Option<anyhow::Error> {
+    let placed = |error: &anyhow::Error| {
+        let incomplete = error.downcast_ref::<crate::sheets::Incomplete>();
+        incomplete.map_or(0, |i| i.placed.len())
+    };
+    (failures.into_iter()).reduce(|a, b| if placed(&b) > placed(&a) { b } else { a })
+}
+
+pub struct PreparedRequest {
+    pub job: Job,
+    pub outlines: HashMap<String, Outline>,
+    sources: crate::lead_in::source::Sources,
+    cutting_sidecars: bool,
+    leads: Option<crate::lead_in::Prepared>,
+    lead_options: Option<crate::lead_in::Options>,
+    common_options: Option<crate::common_line::Options>,
+    quick_start: bool,
+    pub(super) placement_anchor: PlacementAnchor,
+    keep: Option<Layout>,
+    /// Kept sheets that are already cut: nothing goes on them.
+    pub(super) cut: HashSet<String>,
+    /// Stocks to fill before the others; empty when that is all of them.
+    pub(super) first: HashSet<String>,
+    /// The part clearance of a sheet with defects, which a kept sheet is.
+    pub(super) defect_clearance: f64,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CuttingReport {
+    #[serde(flatten)]
+    pub validation: Report,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub common_line: Option<Vec<crate::common_line::Report>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lead_in: Option<crate::lead_in::LayoutPlan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement_anchor: Option<Vec<AnchorMove>>,
+    #[serde(skip)]
+    sources: Option<crate::lead_in::source::Sources>,
+}
+
+impl Request {
+    pub fn prepare(&self, library: &Library) -> Result<PreparedRequest> {
+        let (job, outlines, defect_clearance) = self.job_and_defect_clearance(library)?;
+        let cutting_sidecars = self.lead_in.is_some() && library.lightburn.is_some();
+        let sources = if cutting_sidecars {
+            library
+                .lightburn_cut_sources()?
+                .context("missing original cutting sources")?
+        } else {
+            // Preserving project exports do not use proxy outlines as cuts.
+            if library.lightburn.is_some() {
+                HashMap::new()
+            } else {
+                crate::lead_in::source::from_outlines(&job, &outlines)?
+            }
+        };
+        let leads = self
+            .lead_in
+            .map(|options| {
+                crate::lead_in::prepare_sources(&job, &sources, options, &HashMap::new())
+            })
+            .transpose()?;
+        let first: HashSet<String> = std::iter::zip(&self.sheets, &job.stocks)
+            .filter(|(sheet, _)| sheet.use_first)
+            .map(|(_, stock)| stock.id.clone())
+            .collect();
+        let first = if first.len() < job.stocks.len() {
+            first
+        } else {
+            HashSet::new()
+        };
+        let keep = self.keep.clone().filter(|k| !k.placements.is_empty());
+        ensure!(
+            keep.is_some() || self.cut_sheets.is_empty(),
+            "cut_sheets needs keep, the layout those sheets are in"
+        );
+        Ok(PreparedRequest {
+            first,
+            job,
+            outlines,
+            sources,
+            cutting_sidecars,
+            leads,
+            lead_options: self.lead_in,
+            common_options: self.common_line,
+            quick_start: self.quick_start,
+            placement_anchor: self.placement_anchor,
+            keep,
+            cut: self.cut_sheets.iter().cloned().collect(),
+            defect_clearance,
+        })
+    }
+
+    /// Recompute from source settings and placed geometry; saved reports are
+    /// never used as authority for export or validation.
+    pub fn cutting_report(&self, library: &Library, layout: &Layout) -> Result<CuttingReport> {
+        self.prepare(library)?.report(layout)
+    }
+}
+
+impl PreparedRequest {
+    pub(super) fn lead_sources(&self) -> Option<&crate::lead_in::source::Sources> {
+        self.leads.as_ref().map(|_| &self.sources)
+    }
+
+    pub fn report(&self, layout: &Layout) -> Result<CuttingReport> {
+        let mut validation = nestbolt_validator::job::validate(&self.job, layout)?;
+        if !validation.valid {
+            return Ok(CuttingReport {
+                validation,
+                common_line: None,
+                lead_in: None,
+                placement_anchor: None,
+                sources: None,
+            });
+        }
+        let common_line = self
+            .common_options
+            .map(|o| crate::common_line::analyze(&self.job, layout, &self.outlines, o))
+            .transpose()?;
+        let lead_in = self
+            .leads
+            .as_ref()
+            .zip(self.lead_options)
+            .map(|(initial, options)| {
+                crate::lead_in::finalize_sources(
+                    &self.job,
+                    &self.sources,
+                    layout,
+                    options,
+                    initial,
+                    common_line.as_deref().unwrap_or_default(),
+                )
+            })
+            .transpose()?;
+        if let Some(leads) = &lead_in {
+            validation.metrics = leads.validation.metrics.clone();
+        }
+        Ok(CuttingReport {
+            validation,
+            common_line,
+            lead_in,
+            placement_anchor: None,
+            sources: self.cutting_sidecars.then(|| self.sources.clone()),
+        })
+    }
+
+    pub fn optimize(
+        &self,
+        options: crate::sheets::Options,
+        progress: impl FnMut(&crate::sheets::Progress, &dyn Fn() -> Option<Layout>),
+    ) -> Result<(crate::sheets::SheetResult, CuttingReport)> {
+        self.run(options, progress)
+            .map_err(|error| explain::failure(&self.job, error))
+    }
+
+    /// Several independent searches side by side, one thread and one seed each
+    /// (`options.seed` and the ones after it), keeping the best result. It
+    /// equals `optimize` with the seed it reports. `repeatable` then says that
+    /// every search finished its work, so that the choice repeats too.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn optimize_best(
+        &self,
+        options: crate::sheets::Options,
+        searches: usize,
+        mut progress: impl FnMut(&crate::sheets::Progress),
+    ) -> Result<(crate::sheets::SheetResult, CuttingReport)> {
+        if searches <= 1 {
+            return self.optimize(options, |p, _| progress(p));
+        }
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let running: Vec<_> = (0..searches as u64)
+                .map(|i| {
+                    let (tx, mut options) = (tx.clone(), options);
+                    options.seed = options.seed.wrapping_add(i);
+                    scope.spawn(move || {
+                        self.run(options, |p, _| {
+                            let _ = tx.send((i, *p));
+                        })
+                    })
+                })
+                .collect();
+            drop(tx);
+            // Report as one search does. In a fill, more material can be better
+            // or worse, so there the first search speaks for all.
+            let mut best: Option<(usize, f64)> = None;
+            for (i, p) in rx {
+                let now = (p.sheets, p.material);
+                if self.job.mode != Mode::All {
+                    if i == 0 {
+                        progress(&p);
+                    }
+                } else if best.is_none_or(|b| now < b) {
+                    best = Some(now);
+                    progress(&p);
+                }
+            }
+            running
+                .into_iter()
+                .map(|r| r.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                .collect()
+        });
+        let repeatable = results
+            .iter()
+            .all(|r| r.as_ref().is_ok_and(|(found, _)| found.repeatable));
+        let mut best = None;
+        let mut failures = vec![];
+        for result in results {
+            match result {
+                Ok(found) => {
+                    let metrics =
+                        |r: &(crate::sheets::SheetResult, _)| r.0.validation.metrics.clone();
+                    let replaces =
+                        best.as_ref()
+                            .is_none_or(|b| match (metrics(&found), metrics(b)) {
+                                (Some(new), Some(old)) => {
+                                    crate::optimize::better(&new, &old, self.job.mode)
+                                }
+                                (new, old) => new.is_some() && old.is_none(),
+                            });
+                    if replaces {
+                        best = Some(found);
+                    }
+                }
+                Err(error) => failures.push(error),
+            }
+        }
+        let (mut result, report) = best.ok_or_else(|| {
+            explain::failure(&self.job, fullest(failures).expect("a search ended"))
+        })?;
+        result.repeatable = repeatable;
+        Ok((result, report))
+    }
+
+    /// How many searches to run side by side unless told: half the logical
+    /// processors, at most four, and fewer for jobs whose collision data is
+    /// large, as in the browser.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn default_searches(&self) -> usize {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get() / 2);
+        let copies: u64 = self.job.parts.iter().map(|p| u64::from(p.quantity)).sum();
+        let vertices: u64 = self
+            .job
+            .parts
+            .iter()
+            .map(|p| {
+                let points = p
+                    .geometry
+                    .iter()
+                    .map(|g| g.outer.len() + g.holes.iter().map(Vec::len).sum::<usize>());
+                points.sum::<usize>() as u64 * u64::from(p.quantity)
+            })
+            .sum();
+        let most = match (vertices, copies) {
+            (500_000.., _) => 1,
+            (_, 1001..) => 2,
+            _ => 4,
+        };
+        cores.clamp(1, most)
+    }
+
+    fn run(
+        &self,
+        mut options: crate::sheets::Options,
+        mut progress: impl FnMut(&crate::sheets::Progress, &dyn Fn() -> Option<Layout>),
+    ) -> Result<(crate::sheets::SheetResult, CuttingReport)> {
+        options.quick_start |= self.quick_start;
+        if let Some(keep) = &self.keep {
+            // Its several short searches start from the layout already on screen.
+            options.first_look = false;
+            return keep::optimize(self, keep, options, &mut progress);
+        }
+        if !self.first.is_empty() {
+            options.first_look = false;
+            let nothing = Layout {
+                version: 1,
+                units: self.job.units,
+                sheets: vec![],
+                placements: vec![],
+            };
+            return keep::optimize(self, &nothing, options, &mut progress);
+        }
+        let mut preview;
+        let progress: &mut ProgressCallback<'_> = if self.placement_anchor.is_none() {
+            &mut progress
+        } else {
+            preview = |p: &crate::sheets::Progress, layout: &dyn Fn() -> Option<Layout>| {
+                let search_job = self.leads.as_ref().map_or(&self.job, |p| &p.collision_job);
+                progress(p, &|| {
+                    anchor::preview(
+                        search_job,
+                        layout()?,
+                        self.placement_anchor,
+                        self.leads.is_some(),
+                    )
+                    .ok()
+                })
+            };
+            &mut preview
+        };
+        let mut result = self.search(&self.job, self.collision_job(), true, options, progress)?;
+        if !self.placement_anchor.is_none() {
+            return anchor::finish(
+                &self.job,
+                result,
+                self.placement_anchor,
+                self.lead_sources(),
+                |l| self.report(l),
+            );
+        }
+        let report = self.report(&result.layout)?;
+        ensure!(
+            report.validation.valid,
+            "final layout failed independent validation"
+        );
+        if let Some(sheets) = &report.common_line {
+            result.riders = sheets.iter().map(|s| s.parts_in_holes).sum();
+        }
+        result.validation.metrics = report.validation.metrics.clone();
+        Ok((result, report))
+    }
+}
+
+impl PreparedRequest {
+    /// The job with reserved lead space around its parts, when leads are requested.
+    pub(super) fn collision_job(&self) -> Option<&Job> {
+        self.leads.as_ref().map(|p| &p.collision_job)
+    }
+
+    /// One search of `job`, which is this request's job or a part of it, with
+    /// this request's cutting options. `collision` is the same job with
+    /// reserved lead space. The common-line bonus is used when `bonus` is set.
+    pub(super) fn search(
+        &self,
+        job: &Job,
+        collision: Option<&Job>,
+        bonus: bool,
+        options: crate::sheets::Options,
+        progress: &mut ProgressCallback<'_>,
+    ) -> Result<crate::sheets::SheetResult> {
+        let allow_part_in_hole = self.common_options.is_none_or(|o| o.allow_part_in_hole);
+        if let Some(common) = self.common_options.filter(|o| bonus && o.search_bonus) {
+            crate::sheets::optimize_with_common_bonus(
+                collision.unwrap_or(job),
+                &crate::common_line::search::Bonus {
+                    job,
+                    outlines: &self.outlines,
+                    options: common,
+                },
+                options,
+                progress,
+            )
+        } else {
+            match collision {
+                Some(collision) => crate::sheets::optimize_with_material(
+                    collision,
+                    job,
+                    options,
+                    allow_part_in_hole,
+                    progress,
+                ),
+                None => crate::sheets::optimize_with_part_in_hole(
+                    job,
+                    options,
+                    allow_part_in_hole,
+                    progress,
+                ),
+            }
+        }
+    }
+}
+
+impl CuttingReport {
+    pub fn review(&self, layout: &Layout, sheet_id: &str) -> Result<crate::export::ReviewPaths> {
+        ensure!(
+            self.validation.valid,
+            "layout failed independent validation: {:?}",
+            self.validation.violations
+        );
+        let mut review = self
+            .lead_in
+            .as_ref()
+            .map(|p| p.review(layout, sheet_id))
+            .transpose()?
+            .unwrap_or_default();
+        let common = self
+            .common_line
+            .as_ref()
+            .and_then(|reports| reports.iter().find(|r| r.sheet_id == sheet_id));
+        if let Some(report) = common {
+            review.common = report.paths.clone();
+            if let Some(cuts) = &report.cuts {
+                review.original_cuts = cuts.clone();
+            }
+        }
+        review.outlines_on_cut = self.common_line.is_some() || self.lead_in.is_some();
+        if let Some(sources) = &self.sources {
+            for p in layout.placements.iter().filter(|p| p.sheet_id == sheet_id) {
+                let source = sources
+                    .get(&p.part_id)
+                    .context("placed copy has no original cutting source")?;
+                let transform = crate::curves::Affine::placement(&p.transform)
+                    .then(crate::curves::Affine::scale(layout.units.to_mm()));
+                review.original_cuts.insert(
+                    format!("{}#{}", p.part_id, p.copy_index),
+                    source
+                        .contours()
+                        .map(|(c, _, closed)| crate::export::CutPath {
+                            curve: c.transformed(&transform),
+                            closed,
+                        })
+                        .collect(),
+                );
+            }
+        }
+        Ok(review)
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use crate::sheets::Incomplete;
+
+    #[test]
+    fn the_failed_search_that_placed_the_most_is_quoted() {
+        let held = |seconds, n| -> anyhow::Error {
+            let placed = vec!["p".to_string(); n];
+            Incomplete { seconds, placed }.into()
+        };
+        let pick = |failures| {
+            let error = fullest(failures).unwrap();
+            error.downcast_ref::<Incomplete>().unwrap().seconds
+        };
+        // The seconds only tell them apart. Equal ones give the first.
+        assert_eq!(pick(vec![held(1.0, 3), held(2.0, 5), held(3.0, 5)]), 2.0);
+        assert_eq!(pick(vec![anyhow::anyhow!("no time"), held(4.0, 1)]), 4.0);
+        let same = fullest(vec![anyhow::anyhow!("one"), anyhow::anyhow!("two")]);
+        assert_eq!(same.unwrap().to_string(), "one");
+        assert!(fullest(vec![]).is_none());
+    }
+}

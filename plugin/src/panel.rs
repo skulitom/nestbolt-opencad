@@ -1,0 +1,676 @@
+//! The panel: what the person fills in, and its way to nest's settings and back.
+use std::collections::{BTreeMap, BTreeSet};
+
+use nest::{Geometry, Object, Question, Role, Settings, Turning};
+use ocs_plugin_api::dialog::{ButtonStyle, DialogControl, DialogValue, PanelDef, PanelSnapshot, TextStyle};
+use ocs_plugin_api::ribbon::IconKind;
+
+use crate::read;
+
+pub const ID: &str = "nestbolt";
+pub const STATUS: &str = "status";
+pub const SELECT: &str = "Select the objects of your parts, then press Nest.";
+/// How many reasons for a refusal the panel shows at once: nest puts the one that helps most first, and each may be
+/// three lines long there. The command line gets all of them.
+pub const REASONS: usize = 1;
+/// The same for what a person should know of a layout.
+pub const WARNINGS: usize = 3;
+pub const ICON: &[u8] = include_bytes!("nest.svg");
+
+const SECONDS: [f64; 3] = [10.0, 30.0, 60.0];
+const TURNING: [(&str, Turning); 3] =
+    [("Any angle", Turning::Any), ("90 degrees", Turning::Quarter), ("None", Turning::None)];
+/// A layer with something selected on it.
+const ROLES: [(&str, Role); 3] = [("Cut", Role::Cut), ("Mark", Role::Mark), ("Leave out", Role::LeaveOut)];
+/// A layer with nothing selected on it: with any role but `LeaveOut` its objects stop the nest inside a part.
+const OTHERS: [(&str, Role); 2] = [("Stop if on a part", Role::Mark), ("Leave out", Role::LeaveOut)];
+/// What stands there instead of a role that nobody can guess.
+const CHOOSE: &str = "Choose...";
+
+impl Row {
+    fn options(&self) -> &'static [(&'static str, Role)] {
+        if self.selected { &ROLES } else { &OTHERS }
+    }
+}
+
+/// The drawing's unit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Unit {
+    pub name: &'static str,
+    pub mm: f64,
+    /// Whether the drawing says so itself; if not, the panel asks.
+    pub known: bool,
+}
+
+const UNNAMED: [(&str, Unit); 2] = [
+    ("Millimetres", Unit { name: "mm", mm: 1.0, known: false }),
+    ("Inches", Unit { name: "inches", mm: 25.4, known: false }),
+];
+
+impl Unit {
+    /// From the drawing's INSUNITS; without it MEASUREMENT (0 is imperial) decides what the panel proposes.
+    pub fn of(insunits: Option<f64>, measurement: Option<f64>) -> Self {
+        let (name, mm) = match insunits.unwrap_or(0.0) as i64 {
+            1 => ("inches", 25.4),
+            2 => ("feet", 304.8),
+            4 => ("mm", 1.0),
+            5 => ("cm", 10.0),
+            6 => ("m", 1000.0),
+            8 => ("microinches", 25.4e-6),
+            9 => ("mils", 0.0254),
+            10 => ("yards", 914.4),
+            13 => ("microns", 1e-3),
+            14 => ("dm", 100.0),
+            21 => ("US survey feet", 1_200_000.0 / 3937.0),
+            _ => return UNNAMED[usize::from(measurement == Some(0.0))].1,
+        };
+        Self { name, mm, known: true }
+    }
+}
+
+/// A layer the panel lists.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub layer: String,
+    pub selected: bool,
+}
+
+/// The selection's layers, then the others that have something near it. An earlier nest is no part of a selection.
+pub fn rows(objects: &[Object]) -> Vec<Row> {
+    let area = read::area(objects);
+    let near = |object: &Object| match (&object.geometry, read::bounds(&object.geometry), area) {
+        (Geometry::Unsupported { blocks_nest, .. }, None, _) => *blocks_nest,
+        (_, Some(bounds), Some(area)) => read::overlap(bounds, area),
+        _ => false,
+    };
+    let mut listed: [BTreeSet<&str>; 2] = Default::default();
+    for object in objects {
+        if object.selected && !read::is_own_layer(&object.layer) {
+            listed[0].insert(&object.layer);
+        } else if near(object) {
+            listed[1].insert(&object.layer);
+        }
+    }
+    let [selected, others] = listed;
+    let row = |layer: &&str, selected| Row { layer: (*layer).to_owned(), selected };
+    selected.iter().map(|l| row(l, true)).chain(others.difference(&selected).map(|l| row(l, false))).collect()
+}
+
+/// A role that the person has given a layer, with the outlines that were in doubt when it was given.
+#[derive(Debug, Clone, PartialEq)]
+struct Answer {
+    layer: String,
+    role: Role,
+    about: BTreeSet<String>,
+}
+
+impl Answer {
+    /// Whether it still holds for its layer, where `there` is selected and `doubted` in doubt now. No outline that it
+    /// wasn't given for is covered by it. "Leave out" was said of all of them together: without the frame, what is
+    /// left of them may be plates.
+    fn holds(&self, there: &BTreeSet<&str>, doubted: &[String]) -> bool {
+        let mut about = self.about.iter().map(|outline| there.contains(outline.as_str()));
+        let same = match self.role {
+            Role::LeaveOut => about.all(|here| here),
+            _ => self.about.is_empty() || about.any(|here| here),
+        };
+        same && doubted.iter().all(|outline| self.about.contains(outline))
+    }
+}
+
+/// What the person has filled in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Form {
+    pub unit: Unit,
+    pub width: f64,
+    pub height: f64,
+    pub gap: f64,
+    pub margin: f64,
+    pub turning: Turning,
+    pub copies: f64,
+    pub seconds: f64,
+    /// Of layers with something selected.
+    pub roles: BTreeMap<String, Role>,
+    /// The roles that the person has set, the last one last. The others are guesses, made anew with every selection.
+    answers: Vec<Answer>,
+    /// The selection's layers that nobody can guess, answered or not.
+    questions: BTreeMap<String, Question>,
+    /// The layers without that may be left behind inside a part.
+    pub others_left_out: BTreeSet<String>,
+    /// The fields the person has typed in, by id. The others hold what we propose.
+    pub typed: BTreeSet<&'static str>,
+}
+
+/// The number fields by id, with their labels.
+const NUMBERS: [(&str, &str); 5] =
+    [("width", "Width"), ("height", "Height"), ("gap", "Gap"), ("margin", "Margin"), ("copies", "Copies of each part")];
+
+impl Form {
+    pub fn new(unit: Unit) -> Self {
+        // Round numbers in the unit people think in.
+        let [width, height, gap, margin] = match unit.name {
+            "inches" => [48.0, 24.0, 0.1, 0.25],
+            "feet" => [4.0, 2.0, 0.01, 0.02],
+            _ => [1000.0, 500.0, 2.0, 5.0].map(|mm| mm / unit.mm),
+        };
+        let (turning, copies, seconds) = (Turning::Any, 1.0, SECONDS[1]);
+        let (roles, answers, questions, others_left_out, typed) = Default::default();
+        Self {
+            unit,
+            width,
+            height,
+            gap,
+            margin,
+            turning,
+            copies,
+            seconds,
+            roles,
+            answers,
+            questions,
+            others_left_out,
+            typed,
+        }
+    }
+
+    /// The form for another drawing in the same unit: the sheet stays, the order doesn't.
+    pub fn for_another(&self) -> Self {
+        let (roles, answers, questions, others_left_out) = Default::default();
+        let mut typed = self.typed.clone();
+        typed.remove("copies");
+        Self { copies: 1.0, roles, answers, questions, others_left_out, typed, ..self.clone() }
+    }
+
+    /// Takes another unit. What the person typed is never converted; what we proposed is proposed anew.
+    pub fn set_unit(&mut self, unit: Unit) {
+        let mut proposed = Self::new(unit);
+        for (id, _) in NUMBERS {
+            if !self.typed.contains(id) {
+                *self.number(id) = *proposed.number(id);
+            }
+        }
+        self.unit = unit;
+    }
+
+    fn number(&mut self, id: &str) -> &mut f64 {
+        match id {
+            "width" => &mut self.width,
+            "height" => &mut self.height,
+            "gap" => &mut self.gap,
+            "margin" => &mut self.margin,
+            _ => &mut self.copies,
+        }
+    }
+
+    /// Takes over what the panel shows; `rows` are the layers it lists. What can't be read keeps its old value and
+    /// is named.
+    pub fn take(&mut self, panel: &PanelSnapshot, rows: &[Row]) -> Result<(), String> {
+        let choice = |id: &str| match panel.values.get(id) {
+            Some(DialogValue::Choice { index, .. }) => Some(*index),
+            _ => None,
+        };
+        if let Some((_, turning)) = choice("turning").and_then(|i| TURNING.get(i)) {
+            self.turning = *turning;
+        }
+        if let Some(seconds) = choice("seconds").and_then(|i| SECONDS.get(i)) {
+            self.seconds = *seconds;
+        }
+        for row in rows {
+            let picked = match panel.values.get(&layer_id(&row.layer)) {
+                Some(DialogValue::Choice { text, .. }) => row.options().iter().find(|(name, _)| name == text),
+                _ => None,
+            };
+            let Some((_, role)) = picked else { continue };
+            if row.selected {
+                if self.roles.insert(row.layer.clone(), *role) != Some(*role) {
+                    self.answered(&row.layer);
+                }
+            } else if *role == Role::LeaveOut {
+                self.others_left_out.insert(row.layer.clone());
+            } else {
+                self.others_left_out.remove(&row.layer);
+            }
+        }
+        let mut wrong = Vec::new();
+        for (id, label) in NUMBERS {
+            match panel.values.get(id) {
+                Some(DialogValue::Number(number)) if number == self.number(id) => {}
+                Some(DialogValue::Number(number)) => {
+                    *self.number(id) = *number;
+                    self.typed.insert(id);
+                }
+                _ => wrong.push(label),
+            }
+        }
+        // After the numbers: those that are still ours follow the unit.
+        if let Some((_, unit)) = choice("unit").and_then(|i| UNNAMED.get(i)).filter(|_| !self.unit.known) {
+            self.set_unit(*unit);
+        }
+        if wrong.is_empty() { Ok(()) } else { Err(format!("Give a number for: {}.", wrong.join(", "))) }
+    }
+
+    /// The person has picked something in the field `control`. For a layer that is a choice, also of what was there.
+    pub fn touched(&mut self, control: &str) {
+        if let Some(layer) = control.strip_prefix(LAYER) {
+            self.answered(layer);
+        }
+    }
+
+    /// Keeps the role that `layer` has now as the person's.
+    fn answered(&mut self, layer: &str) {
+        let Some(role) = self.roles.get(layer).copied() else { return };
+        let about = self.questions.get(layer).map(|question| question.outlines.iter().cloned().collect());
+        let answer = Answer { layer: layer.to_owned(), role, about: about.unwrap_or_default() };
+        self.answers.retain(|old| (&old.layer, &old.about) != (&answer.layer, &answer.about));
+        self.answers.push(answer);
+    }
+
+    /// Gives the layers of the `selected` objects their roles: the person's, where they still hold, or the guessed
+    /// ones. One with neither is open: the person has to choose.
+    pub fn guess(&mut self, selected: &[Object], proposed: BTreeMap<String, Result<Role, Question>>) {
+        let mut there: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for object in selected {
+            there.entry(&object.layer).or_default().insert(&object.handle);
+        }
+        self.questions.clear();
+        for (layer, proposal) in proposed {
+            let there = there.remove(layer.as_str()).unwrap_or_default();
+            let doubted = proposal.as_ref().err().map_or(&[][..], |question| &question.outlines);
+            let holds = |answer: &&Answer| answer.layer == layer && answer.holds(&there, doubted);
+            let answer = self.answers.iter().rev().find(holds).map(|answer| answer.role);
+            match answer.or(proposal.as_ref().ok().copied()) {
+                Some(role) => self.roles.insert(layer.clone(), role),
+                None => self.roles.remove(&layer),
+            };
+            if let Err(question) = proposal {
+                self.questions.insert(layer, question);
+            }
+        }
+    }
+
+    fn role(&self, row: &Row) -> Option<Role> {
+        match row.selected {
+            true => self.roles.get(&row.layer).copied(),
+            false if self.others_left_out.contains(&row.layer) => Some(Role::LeaveOut),
+            false => Some(Role::Mark),
+        }
+    }
+
+    /// What is known of the first layer that has no role yet, for the person who has to choose.
+    pub fn question(&self, rows: &[Row]) -> Option<&str> {
+        let mut open = rows.iter().filter(|row| self.role(row).is_none());
+        open.find_map(|row| self.questions.get(&row.layer)).map(|question| question.text.as_str())
+    }
+
+    /// What Nest asks for while layers have no role.
+    pub fn open(&self, rows: &[Row]) -> Option<String> {
+        let open: Vec<&str> =
+            rows.iter().filter(|row| self.role(row).is_none()).map(|row| row.layer.as_str()).collect();
+        let (last, others) = open.split_last()?;
+        Some(match others {
+            [] => format!("Choose what layer {last} is"),
+            _ => format!("Choose what layers {} and {last} are", others.join(", ")),
+        })
+    }
+
+    /// Which fields for layers want an answer.
+    pub fn marks(&self, rows: &[Row]) -> impl Iterator<Item = (String, DialogValue)> {
+        let mark = |row: &Row| (format!("{}:invalid", layer_id(&row.layer)), self.role(row).is_none());
+        rows.iter().map(mark).map(|(id, open)| (id, DialogValue::Invalid(open))).collect::<Vec<_>>().into_iter()
+    }
+
+    /// Whether a nest with these settings is still what the form asks for. A layer that was cut and is no longer
+    /// selected changes nothing by itself: a click beside the parts is enough for that.
+    pub fn asks_for(&self, rows: &[Row], settings: &Settings) -> bool {
+        let same = |row: &Row| match settings.roles.get(&row.layer) {
+            role if row.selected => self.role(row).as_ref() == role,
+            None | Some(Role::Cut) => true,
+            role => self.role(row).as_ref() == role,
+        };
+        settings.sheet == [self.width, self.height]
+            && [settings.gap, settings.margin, settings.unit_mm] == [self.gap, self.margin, self.unit.mm]
+            && (settings.turning, f64::from(settings.copies)) == (self.turning, self.copies)
+            && rows.iter().all(same)
+    }
+
+    pub fn settings(&self, rows: &[Row]) -> Result<Settings, String> {
+        let Self { width, height, gap, margin, copies, .. } = *self;
+        let room = width.min(height) - 2.0 * margin;
+        let wrong = [
+            (width <= 0.0 || height <= 0.0, "The sheet needs a width and a height above zero."),
+            (gap < 0.0 || margin < 0.0, "Gap and margin can't be below zero."),
+            (width > 0.0 && height > 0.0 && room <= 0.0, "The margin leaves nothing of the sheet."),
+            (copies.fract() != 0.0 || !(1.0..=10_000.0).contains(&copies), "Copies is a whole number from 1 to 10000."),
+        ];
+        if let Some((_, text)) = wrong.iter().find(|(wrong, _)| *wrong) {
+            return Err((*text).to_owned());
+        }
+        if let Some(open) = self.open(rows) {
+            return Err(format!("{open}."));
+        }
+        Ok(Settings {
+            sheet: [width, height],
+            gap,
+            margin,
+            turning: self.turning,
+            copies: copies as u32,
+            seconds: self.seconds,
+            unit_mm: self.unit.mm,
+            roles: rows.iter().filter_map(|row| Some((row.layer.clone(), self.role(row)?))).collect(),
+        })
+    }
+
+    /// The panel with these values and layers.
+    pub fn panel(&self, rows: &[Row]) -> PanelDef {
+        let unit = self.unit.name;
+        let choice = |id: &str, label: &str, options: Vec<String>, default_index: usize| DialogControl::Choice {
+            id: id.into(),
+            label: label.into(),
+            options,
+            default_index,
+        };
+        let names = |options: &[(&str, Role)]| options.iter().map(|(name, _)| (*name).to_owned()).collect::<Vec<_>>();
+        let heading =
+            |text: &str| DialogControl::StyledText { text: text.into(), style: TextStyle::Heading, align_h: None };
+        let button = |id: &str, label: &str, style, action: &str| DialogControl::StyledButton {
+            id: id.into(),
+            label: label.into(),
+            style,
+            action: Some(action.into()),
+            align_h: None,
+            width: None,
+        };
+
+        let mut values = self.clone();
+        let mut numbers = NUMBERS.map(|(id, label)| {
+            let copies = id == "copies";
+            DialogControl::Number {
+                id: id.into(),
+                label: label.into(),
+                default: *values.number(id),
+                min: Some(if copies { 1.0 } else { 0.0 }),
+                max: None,
+                step: copies.then_some(1.0),
+            }
+        });
+        let mut controls = vec![heading(&format!("Sheet, in {unit}"))];
+        if !self.unit.known {
+            let index = UNNAMED.iter().position(|(_, unit)| *unit == self.unit).unwrap_or(0);
+            let options = UNNAMED.iter().map(|(name, _)| (*name).to_owned()).collect();
+            controls.push(choice("unit", "Drawing unit", options, index));
+        }
+        let copies = std::mem::replace(&mut numbers[4], heading("Layers"));
+        controls.extend(numbers);
+        if !rows.iter().any(|row| row.selected) {
+            controls.push(DialogControl::InfoText { text: "Nothing is selected.".into(), align_h: None });
+        }
+        let others = rows.iter().position(|row| !row.selected);
+        for (index, row) in rows.iter().enumerate() {
+            if Some(index) == others {
+                controls.push(heading("Layers not selected"));
+            }
+            let mut options = names(row.options());
+            let role = self.role(row);
+            let chosen = row.options().iter().position(|(_, option)| Some(*option) == role).unwrap_or_else(|| {
+                options.insert(0, CHOOSE.to_owned());
+                0
+            });
+            controls.push(choice(&layer_id(&row.layer), &row.layer, options, chosen));
+            if let Some(question) = self.questions.get(&row.layer).filter(|_| role.is_none()) {
+                controls.push(DialogControl::InfoText { text: question.reason.clone(), align_h: None });
+            }
+        }
+        let turning = TURNING.iter().position(|(_, turning)| *turning == self.turning).unwrap_or(0);
+        let seconds = SECONDS.iter().position(|seconds| *seconds == self.seconds).unwrap_or(1);
+        controls.extend([
+            heading("Nest"),
+            copies,
+            choice("turning", "Turning", TURNING.map(|(name, _)| name.to_owned()).to_vec(), turning),
+            choice("seconds", "Search time", SECONDS.map(|seconds| format!("{seconds} s")).to_vec(), seconds),
+        ]);
+        let mut panel = PanelDef::new(ID, "Nestbolt").with_command("NEST").with_icon(IconKind::Svg(ICON));
+        panel.controls = controls;
+        // The buttons stand on the panel's bottom edge and the text above them, so that they stay where they are
+        // when it grows.
+        for (layer, question) in &self.questions {
+            panel = panel.with_tooltip(layer_id(layer), &question.text);
+        }
+        panel
+            .with_tooltip("unit", "The drawing does not name its unit. What is a length of 1 in it?")
+            .with_tooltip("gap", "The least distance between two parts")
+            .with_tooltip("margin", "The least distance from a part to the edge of the sheet")
+            .with_footer(DialogControl::Label { id: STATUS.into(), text: SELECT.into(), align_h: None })
+            .with_footer(DialogControl::Row {
+                controls: vec![
+                    button("run", "Nest", ButtonStyle::Primary, "NEST_RUN"),
+                    button("stop", "Stop", ButtonStyle::Normal, "NEST_STOP"),
+                    button("place", "Place", ButtonStyle::Normal, "NEST_PLACE"),
+                ],
+                align_h: None,
+                align_v: None,
+            })
+    }
+}
+
+const LAYER: &str = "layer ";
+
+fn layer_id(layer: &str) -> String {
+    format!("{LAYER}{layer}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn object(layer: &str, selected: bool, geometry: Geometry) -> Object {
+        Object { handle: layer.into(), layer: layer.into(), selected, geometry, extent: None }
+    }
+
+    fn row(layer: &str, selected: bool) -> Row {
+        Row { layer: layer.into(), selected }
+    }
+
+    /// Selects `objects`, by handle and layer, with the outlines in doubt by layer; every other layer is guessed `Cut`.
+    fn select(form: &mut Form, objects: &[(&str, &str)], doubts: &[(&str, &[&str])]) {
+        let shape = Geometry::Circle { center: [0.0, 0.0], radius: 1.0 };
+        let named =
+            |(handle, layer): &(&str, &str)| Object { handle: (*handle).into(), ..object(layer, true, shape.clone()) };
+        let objects: Vec<Object> = objects.iter().map(named).collect();
+        let mut proposed: BTreeMap<_, _> = objects.iter().map(|object| (object.layer.clone(), Ok(Role::Cut))).collect();
+        for (layer, outlines) in doubts {
+            let outlines = outlines.iter().map(|outline| (*outline).to_owned()).collect();
+            let question = Question { outlines, reason: "Goes round 4.".into(), text: format!("What is {layer}?") };
+            proposed.insert((*layer).to_owned(), Err(question));
+        }
+        form.guess(&objects, proposed);
+    }
+
+    fn pick(form: &mut Form, layer: &str, role: Role) {
+        form.roles.insert(layer.into(), role);
+        form.touched(&layer_id(layer));
+    }
+
+    #[test]
+    fn units_come_from_the_drawing_or_are_asked_for() {
+        assert_eq!(Unit::of(Some(4.0), None), Unit { name: "mm", mm: 1.0, known: true });
+        assert_eq!(Unit::of(Some(1.0), Some(1.0)).mm, 25.4);
+        assert_eq!(Unit::of(Some(0.0), Some(0.0)), Unit { name: "inches", mm: 25.4, known: false });
+        assert_eq!(Unit::of(None, None), Unit { name: "mm", mm: 1.0, known: false });
+        let metres = Form::new(Unit::of(Some(6.0), None));
+        assert_eq!((metres.width, metres.gap), (1.0, 0.002));
+    }
+
+    #[test]
+    fn the_list_has_the_selection_and_what_lies_near_it() {
+        let circle = |x: f64| Geometry::Circle { center: [x, 0.0], radius: 10.0 };
+        let kind = |blocks_nest| Geometry::Unsupported { what: "a block".into(), bounds: None, blocks_nest };
+        let objects = [
+            object("CUT", true, circle(0.0)),
+            object("CUT", false, circle(0.0)),
+            object("HOLES", false, circle(5.0)),
+            object("FAR", false, circle(500.0)),
+            object("nest_CUT", true, circle(700.0)),
+            object("NEST_HOLES", true, circle(1.0)),
+            object("LOST", false, kind(true)),
+            object("DIM", false, kind(false)),
+        ];
+        let others = ["HOLES", "LOST", "NEST_HOLES"].map(|layer| row(layer, false));
+        assert_eq!(rows(&objects), [&[row("CUT", true)][..], &others].concat());
+    }
+
+    #[test]
+    fn the_panel_gives_back_what_was_put_in() {
+        let rows = [row("CUT", true), row("NOTES", false)];
+        let mut form = Form::new(Unit::of(None, None));
+        select(&mut form, &[("1", "CUT")], &[]);
+        assert_eq!((form.role(&rows[0]), form.role(&rows[1])), (Some(Role::Cut), Some(Role::Mark)));
+        let mut snapshot = PanelSnapshot {
+            panel_id: ID.into(),
+            plugin_id: String::new(),
+            tab_id: 1,
+            values: Default::default(),
+            raw_text: Default::default(),
+            errors: Vec::new(),
+        };
+        let choice = |index| DialogValue::Choice { index, text: String::new() };
+        for (id, value) in [
+            ("unit", choice(1)),
+            ("turning", choice(1)),
+            ("seconds", choice(2)),
+            ("layer CUT", DialogValue::Choice { index: 1, text: "Mark".into() }),
+            ("layer NOTES", DialogValue::Choice { index: 1, text: "Leave out".into() }),
+            ("width", DialogValue::Number(96.0)),
+            ("height", DialogValue::Number(48.0)),
+            ("gap", DialogValue::Number(0.25)),
+            ("margin", DialogValue::Number(0.5)),
+        ] {
+            snapshot.values.insert(id.into(), value);
+        }
+        assert_eq!(form.take(&snapshot, &rows).unwrap_err(), "Give a number for: Copies of each part.");
+        snapshot.values.insert("copies".into(), DialogValue::Number(12.0));
+        form.take(&snapshot, &rows).unwrap();
+        let settings = form.settings(&rows).unwrap();
+        assert_eq!((settings.sheet, settings.gap, settings.margin), ([96.0, 48.0], 0.25, 0.5));
+        assert_eq!((settings.turning, settings.copies, settings.seconds), (Turning::Quarter, 12, 60.0));
+        assert_eq!(settings.unit_mm, 25.4);
+        assert_eq!(settings.roles, BTreeMap::from([("CUT".into(), Role::Mark), ("NOTES".into(), Role::LeaveOut)]));
+        assert!(form.asks_for(&rows, &settings));
+        // The person's Mark stays, whatever the guess.
+        select(&mut form, &[("1", "CUT"), ("2", "OTHER")], &[]);
+        assert_eq!(form.settings(&rows).unwrap(), settings);
+        for (wrong, text) in [
+            (Form { copies: 1.5, ..form.clone() }, "Copies is a whole number from 1 to 10000."),
+            (Form { margin: 24.0, ..form.clone() }, "The margin leaves nothing of the sheet."),
+            (Form { gap: -1.0, ..form.clone() }, "Gap and margin can't be below zero."),
+            (Form { width: 0.0, ..form.clone() }, "The sheet needs a width and a height above zero."),
+        ] {
+            assert_eq!(wrong.settings(&rows).unwrap_err(), text);
+        }
+    }
+
+    #[test]
+    fn a_new_unit_changes_what_we_proposed_and_nothing_typed() {
+        let mut form = Form::new(Unit::of(None, None));
+        let mut snapshot = PanelSnapshot {
+            panel_id: ID.into(),
+            plugin_id: String::new(),
+            tab_id: 1,
+            values: Default::default(),
+            raw_text: Default::default(),
+            errors: Vec::new(),
+        };
+        for (id, number) in [("width", 60.0), ("height", 500.0), ("gap", 2.0), ("margin", 5.0), ("copies", 1.0)] {
+            snapshot.values.insert(id.into(), DialogValue::Number(number));
+        }
+        snapshot.values.insert("unit".into(), DialogValue::Choice { index: 1, text: "Inches".into() });
+        form.take(&snapshot, &[]).unwrap();
+        assert_eq!((form.unit.name, form.width, form.height, form.gap, form.margin), ("inches", 60.0, 24.0, 0.1, 0.25));
+        // The panel shows the new proposals now, and they stay ours.
+        for (id, number) in [("height", 24.0), ("gap", 0.1), ("margin", 0.25)] {
+            snapshot.values.insert(id.into(), DialogValue::Number(number));
+        }
+        snapshot.values.insert("unit".into(), DialogValue::Choice { index: 0, text: "Millimetres".into() });
+        form.take(&snapshot, &[]).unwrap();
+        assert_eq!((form.unit.name, form.width, form.height), ("mm", 60.0, 500.0));
+    }
+
+    #[test]
+    fn a_layer_nobody_can_guess_has_to_be_chosen() {
+        let rows = [row("FRAME", true), row("CUT", true), row("X", true)];
+        let mut form = Form::new(Unit::of(Some(4.0), None));
+        let objects = [("1", "CUT"), ("F", "FRAME"), ("X", "X")];
+        select(&mut form, &objects, &[("FRAME", &["F"]), ("X", &["X"])]);
+        assert_eq!(form.settings(&rows).unwrap_err(), "Choose what layers FRAME and X are.");
+        assert_eq!(form.question(&rows), Some("What is FRAME?"));
+        let options = |form: &Form, layer: &str| {
+            form.panel(&rows).controls.into_iter().find_map(|control| match control {
+                DialogControl::Choice { id, options, default_index, .. } if id == layer_id(layer) => {
+                    Some((options.len(), options[default_index].clone()))
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(options(&form, "FRAME").unwrap(), (4, CHOOSE.to_owned()));
+        assert_eq!(options(&form, "CUT").unwrap(), (3, "Cut".to_owned()));
+        let reasons = |form: &Form| {
+            let is_reason = |control: &&DialogControl| matches!(control, DialogControl::InfoText { .. });
+            form.panel(&rows).controls.iter().filter(is_reason).count()
+        };
+        assert_eq!(reasons(&form), 2);
+        // To touch it is not to choose; to pick a role is.
+        form.touched("layer FRAME");
+        assert_eq!(form.open(&rows[..2]).unwrap(), "Choose what layer FRAME is");
+        pick(&mut form, "FRAME", Role::LeaveOut);
+        assert_eq!(options(&form, "FRAME").unwrap(), (3, "Leave out".to_owned()));
+        assert_eq!((reasons(&form), form.question(&rows)), (1, Some("What is X?")));
+        select(&mut form, &objects[..2], &[("FRAME", &["F"])]);
+        assert!(form.settings(&rows[..2]).is_ok(), "an answer stays for the same outlines");
+    }
+
+    #[test]
+    fn an_answer_holds_for_the_outlines_it_was_given_for() {
+        let mut form = Form::new(Unit::of(Some(4.0), None));
+        let zero = row("0", true);
+        let (first, second) = ([("F", "0"), ("P", "CUT")], [("Q", "0"), ("H", "HOLES")]);
+        select(&mut form, &first, &[("0", &["F"])]);
+        pick(&mut form, "0", Role::LeaveOut);
+        // Another plate, with holes: asked again. Each of them keeps its own answer.
+        select(&mut form, &second, &[("0", &["Q"])]);
+        assert_eq!(form.role(&zero), None);
+        pick(&mut form, "0", Role::Cut);
+        select(&mut form, &first, &[("0", &["F"])]);
+        assert_eq!(form.role(&zero), Some(Role::LeaveOut));
+        select(&mut form, &second, &[("0", &["Q"])]);
+        assert_eq!(form.role(&zero), Some(Role::Cut));
+        // Both of them, or one more that goes round something.
+        select(&mut form, &[first, second].concat(), &[("0", &["F", "Q"])]);
+        assert_eq!(form.role(&zero), None);
+        // A plain plate alone: the frame's answer is not about it.
+        select(&mut form, &[("S", "0")], &[]);
+        assert_eq!(form.role(&zero), Some(Role::Cut));
+        // The frame alone is still the frame.
+        select(&mut form, &first[..1], &[]);
+        assert_eq!(form.role(&zero), Some(Role::LeaveOut));
+    }
+
+    #[test]
+    fn leave_out_was_said_of_all_of_them_together() {
+        let mut form = Form::new(Unit::of(Some(4.0), None));
+        let zero = row("0", true);
+        for (role, without) in [(Role::LeaveOut, None), (Role::Cut, Some(Role::Cut))] {
+            select(&mut form, &[("F", "0"), ("P", "0"), ("H", "HOLES")], &[("0", &["F", "P"])]);
+            pick(&mut form, "0", role);
+            // The frame has gone to a layer of its own: what is left are the plates.
+            select(&mut form, &[("F", "FRAME"), ("P", "0"), ("H", "HOLES")], &[("0", &["P"]), ("FRAME", &["F"])]);
+            assert_eq!(form.role(&zero), without);
+        }
+    }
+
+    #[test]
+    fn a_layer_that_joins_the_selection_gets_a_guess_of_its_own() {
+        let mut form = Form::new(Unit::of(Some(4.0), None));
+        select(&mut form, &[], &[]);
+        assert_eq!(form.role(&row("HOLES", false)), Some(Role::Mark));
+        select(&mut form, &[("H", "HOLES")], &[]);
+        assert_eq!(form.role(&row("HOLES", true)), Some(Role::Cut));
+    }
+}

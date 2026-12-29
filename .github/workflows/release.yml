@@ -1,0 +1,129 @@
+name: Release
+
+# Started by hand. It builds and checks all files and keeps them as artifacts of the run. With "draft" ticked it also
+# puts them in a DRAFT release, which nobody sees until a person publishes it: only then does Open CAD Studio's Plugin
+# Manager find them.
+on:
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Make a draft release of this commit (without it this is a dry run)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows, os: windows-latest }
+          - { name: linux, os: ubuntu-latest }
+          - { name: macos, os: macos-latest }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - run: rustup show
+      - name: Build and lay out
+        if: runner.os != 'Linux'
+        run: python tools/package.py
+      # A library needs the glibc of the system it is linked on, or a newer one. The runner's is newer than that of
+      # many a desktop, so the Linux library is linked in manylinux_2_28, pinned by digest.
+      - name: Build in a container and lay out
+        if: runner.os == 'Linux'
+        env:
+          IMAGE: quay.io/pypa/manylinux_2_28_x86_64:2026.12.19-1@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7
+          RUSTUP_INIT_URL: https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init
+          RUSTUP_INIT_SHA256: dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/src" -w /src -e CARGO_HOME=/opt/cargo -e RUSTUP_HOME=/opt/rustup \
+            -e RUSTUP_INIT_URL -e RUSTUP_INIT_SHA256 "$IMAGE" \
+            bash -euo pipefail -c 'curl --proto "=https" --tlsv1.2 -sSfo /tmp/rustup-init "$RUSTUP_INIT_URL"
+              echo "$RUSTUP_INIT_SHA256  /tmp/rustup-init" | sha256sum --check --strict
+              chmod +x /tmp/rustup-init
+              /tmp/rustup-init -y --no-modify-path --default-toolchain none
+              /opt/cargo/bin/rustup toolchain install
+              /opt/cargo/bin/cargo build --release --locked -p nestbolt-opencad'
+          sudo chown -R "$(id -u):$(id -g)" target
+          python tools/package.py --library target/release/libnestbolt_opencad.so
+      - name: Check that the Linux library needs no newer glibc than 2.28
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          library=$(ls target/dist/*.so)
+          need=$(objdump -p "$library" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -V | tail -n 1)
+          test -n "$need"
+          echo "$library needs glibc $need"
+          if [[ "$(printf '%s\n2.28\n' "$need" | sort -V | tail -n 1)" != 2.28 ]]; then
+            echo "::error::$library needs glibc $need"; exit 1
+          fi
+          if objdump -p "$library" | grep -E 'GLIBC_ABI_'; then
+            echo "::error::$library needs a glibc feature that older ones do not have"; exit 1
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.name }}
+          path: target/dist/*
+          if-no-files-found: error
+
+  draft:
+    name: Draft release
+    if: inputs.draft
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      # The macOS library stays an artifact: nobody has started it yet. Its notices are there, with those of the others.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: linux
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: windows
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: macos
+          path: macos
+      - run: cp macos/THIRD-PARTY-NOTICES-*.txt dist/
+      - name: Make the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' dist/plugin.toml)
+          if gh release view "v$version" > /dev/null 2>&1; then
+            echo "::error::v$version has a release already"; exit 1
+          fi
+          cat > notes.md <<NOTES
+          For Open CAD Studio 2026.53 or later: open its Plugin Manager and install Nestbolt.
+
+          - Windows: tried by us in Open CAD Studio 2026.53.
+          - Linux (glibc 2.28 or later): built and checked, but not started by us yet.
+
+          Source: this repository at ${GITHUB_SHA}. Licence: GPL-3.0-only; the licences of what is linked in are in the file THIRD-PARTY-NOTICES of each system.
+          NOTES
+          gh release create "v$version" dist/* --draft --target "$GITHUB_SHA" --title "Nestbolt $version" --notes-file notes.md

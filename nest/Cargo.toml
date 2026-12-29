@@ -1,0 +1,18 @@
+[package]
+name = "nestbolt-opencad-nest"
+description = "Selected drawing objects in, checked sheet layouts out. Knows nothing of Open CAD Studio."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+name = "nest"
+
+[dependencies]
+nestbolt-core = { path = "../vendor/nestbolt/crates/core" }
+nestbolt-validator = { path = "../vendor/nestbolt/crates/validator" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
