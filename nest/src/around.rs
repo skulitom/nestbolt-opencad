@@ -4,6 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::guess::guesses;
+use crate::loose::{Inner, gone_round, hull};
+use crate::names::says_dimension;
 use crate::parts::{Drawing, Found, Nested, Trouble, apart, going, is_result, list, short};
 use crate::rims::{self, GAPS, Rim, closed_path};
 use crate::shape::{Curve, P, area, far, lies};
@@ -17,7 +19,24 @@ fn capital(mut text: String) -> String {
 }
 
 /// Outlines round parts and those parts, by layer and what is wrong with it.
-type Grouped = BTreeMap<(String, &'static str), (Vec<Vec<usize>>, BTreeSet<usize>)>;
+type Grouped = BTreeMap<(String, &'static str), Group>;
+
+/// Lines that don't go along with a part: they stay without a word of the person, are left out by
+/// it, or are taken for dimensions, on this layer.
+#[derive(Clone, Copy)]
+enum Kind<'a> {
+    Stays,
+    Left,
+    Dimensions(&'a str),
+}
+
+#[derive(Default)]
+struct Group {
+    outlines: Vec<Vec<usize>>,
+    parts: BTreeSet<usize>,
+    /// One of them may be a field between dimensions.
+    is_rough: bool,
+}
 
 impl Drawing<'_> {
     /// Selected layers that nobody has given a role, with what they may be.
@@ -142,7 +161,8 @@ impl Drawing<'_> {
         let mut needed: BTreeSet<usize> = going(found).collect();
         let is_text = |i: &usize| matches!(self.objects[*i].geometry, Geometry::Text { .. });
         let left_out = |i: usize| self.role(i) == Some(Role::LeaveOut);
-        let rims_of = |of: &dyn Fn(usize) -> bool| {
+        let dimensions = self.dimensions();
+        let all_rims_of = |of: &dyn Fn(usize) -> bool| {
             let lines: Vec<(usize, &Curve)> = (0..self.objects.len())
                 .filter(|i| of(*i) && !is_text(i))
                 .filter_map(|i| Some((i, self.curves[i].as_ref()?)))
@@ -154,29 +174,51 @@ impl Drawing<'_> {
             rims.extend(boxes);
             rims
         };
+        let rims_of =
+            |of: &dyn Fn(usize) -> bool| all_rims_of(&|i| of(i) && !dimensions.contains(&i));
         // Each layer by itself too: an older line of another one may end on an outline's joint.
         let on_layer = |layer: &str| rims_of(&|i| self.objects[i].layer == layer);
-        let left = (self.settings.roles.iter()).filter(|(_, role)| **role == Role::LeaveOut);
-        let left: BTreeMap<&str, Vec<Rim>> = left
-            .map(|(layer, _)| (layer.as_str(), on_layer(layer)))
-            .collect();
+        let left = || (self.settings.roles.iter()).filter(|(_, role)| **role == Role::LeaveOut);
+        let left_rims: Vec<Rim> = left().flat_map(|(layer, _)| on_layer(layer)).collect();
+        let outers: Vec<Inner> = found.iter().map(|f| f.outer.inner()).collect();
+        // Lines that go round parts without meeting.
+        let mut unmet: Vec<Rim> = vec![];
         let mut around: Vec<(Rim, Vec<usize>)> = vec![];
-        for is_left in [false, true] {
+        // The same for what is taken for dimensions. It doesn't stop the nest, but it is told.
+        let mut dimensioned: Vec<(Rim, Vec<usize>)> = vec![];
+        let layer = |i: usize| self.objects[i].layer.as_str();
+        let on_dimensions: BTreeSet<&str> = dimensions.iter().map(|&i| layer(i)).collect();
+        let kinds = [Kind::Stays, Kind::Left].into_iter();
+        for kind in kinds.chain(on_dimensions.into_iter().map(Kind::Dimensions)) {
             let stays = |i: usize| {
-                left_out(i) == is_left && !needed.contains(&i) && !twice.contains_key(&i)
+                let is_of_kind = match kind {
+                    Kind::Dimensions(name) => dimensions.contains(&i) && layer(i) == name,
+                    _ => !dimensions.contains(&i) && left_out(i) == matches!(kind, Kind::Left),
+                };
+                is_of_kind && !needed.contains(&i) && !twice.contains_key(&i)
             };
-            let mut rims = rims_of(&stays);
-            if is_left {
-                let own = left.values().flatten().cloned();
-                rims.extend(own);
+            let mut rims = all_rims_of(&stays);
+            if matches!(kind, Kind::Left) {
+                rims.extend(left_rims.iter().cloned());
                 rims.sort_by(|a, b| a.objects.cmp(&b.objects));
                 rims.dedup_by(|a, b| a.objects == b.objects);
             }
+            let closed = rims.len();
+            let is_dimension = matches!(kind, Kind::Dimensions(_));
+            // Dimensions stop nothing, so they are looked at in both ways: lines that nearly meet
+            // may go round an opening too close to them, and others round it from afar.
+            let met = if is_dimension { &[][..] } else { &rims[..] };
+            let (loose, inner) = self.loose_lines(&stays, met, &outers, band);
+            unmet.extend(loose.iter().filter(|_| !is_dimension).cloned());
+            rims.extend(loose);
             let mut held: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
             for (p, part) in found.iter().enumerate() {
-                let holds = |r: &usize| rims[*r].holds(&part.outer.ring, part.outer.bounds, band);
+                let holds = |r: &usize| match r.checked_sub(closed) {
+                    Some(loose) => inner[loose].contains(&p),
+                    None => rims[*r].holds(&part.outer.ring, part.outer.bounds, band),
+                };
                 let mut round: Vec<usize> = (0..rims.len()).filter(holds).collect();
-                if !is_left {
+                if matches!(kind, Kind::Stays) {
                     // Only the outermost: with that put right the others are seen in another light.
                     let wide = |a: &usize, b: &usize| rims[*a].width().total_cmp(&rims[*b].width());
                     round = round.into_iter().max_by(wide).into_iter().collect();
@@ -185,16 +227,27 @@ impl Drawing<'_> {
                     held.entry(r).or_default().push(p);
                 }
             }
-            around.extend(held.into_iter().map(|(r, parts)| (rims[r].clone(), parts)));
+            let round = held.into_iter().map(|(r, parts)| (rims[r].clone(), parts));
+            if is_dimension {
+                dimensioned.extend(round);
+            } else {
+                around.extend(round);
+            }
         }
         needed.extend(inside);
         let in_a_part = |rim: &&Rim| {
+            // The box round a net of lines may reach into parts that none of them does.
+            let own = |&i: &usize| Some(self.curves[i].as_ref()?.points.clone());
+            let paths: Option<Vec<Vec<P>>> = rim.objects.iter().map(own).collect();
+            let paths = paths.unwrap_or_else(|| vec![closed_path(&rim.ring)]);
             let near = |f: &&Found| !apart(f.outer.bounds, rim.bounds, band);
-            let path = closed_path(&rim.ring);
             let mut near = found.iter().filter(near);
-            near.any(|f| lies(&path, &f.outer.ring, band).inside)
+            near.any(|f| paths.iter().any(|p| lies(p, &f.outer.ring, band).inside))
         };
         // What the layers that are left out have inside parts.
+        let on = |name: &str| all_rims_of(&|i| layer(i) == name);
+        let left: BTreeMap<&str, Vec<Rim>> =
+            left().map(|(name, _)| (name.as_str(), on(name))).collect();
         let mut behind: BTreeMap<&str, Vec<&Rim>> = (left.iter())
             .map(|(layer, rims)| (*layer, rims.iter().filter(in_a_part).collect()))
             .collect();
@@ -221,10 +274,11 @@ impl Drawing<'_> {
             let mut all = rims_of(&|_| true);
             let layers: BTreeSet<&String> = self.objects.iter().map(|o| &o.layer).collect();
             all.extend(layers.into_iter().flat_map(|l| on_layer(l)));
-            wrong.extend(self.half_left_out(&around, &behind, &all, band));
+            wrong.extend(self.half_left_out(&around, &behind, &all, &unmet, band));
         }
+        let is_unmet = |r: &Rim| unmet.iter().any(|u| u.objects[0] == r.objects[0]);
         let (mut asked, mut said) = (Grouped::new(), Grouped::new());
-        for (rim, parts) in around {
+        for (rim, parts) in around.into_iter().chain(dimensioned) {
             let first = rim.objects[0];
             let Object {
                 layer, selected, ..
@@ -233,7 +287,15 @@ impl Drawing<'_> {
                 if self.curves[first].is_none() && (!left_out(first) || self.is_drawn(first)) {
                     "can't be read"
                 } else if left_out(first) {
-                    ""
+                    match rim.is_rough {
+                        _ if is_unmet(&rim) || dimensions.contains(&first) => "loose",
+                        true => "rough",
+                        false => "closed",
+                    }
+                } else if dimensions.contains(&first) {
+                    "dimensions"
+                } else if is_unmet(&rim) {
+                    "not closed"
                 } else if is_result(layer) {
                     "from an earlier nest"
                 } else if *selected {
@@ -241,29 +303,50 @@ impl Drawing<'_> {
                 } else {
                     "not selected"
                 };
-            let to = if state.is_empty() {
+            let to = if ["loose", "rough", "closed", "dimensions"].contains(&state) {
                 &mut said
             } else {
                 &mut asked
             };
-            let (objects, all) = to.entry((layer.clone(), state)).or_default();
-            objects.push(rim.objects);
-            all.extend(parts);
+            let group = to.entry((layer.clone(), state)).or_default();
+            group.is_rough |= rim.is_rough || says_dimension(layer);
+            group.outlines.push(rim.objects);
+            group.parts.extend(parts);
         }
         let lie = |parts: &BTreeSet<usize>| match parts.len() {
             1 => "1 part lies".into(),
             n => format!("{n} parts lie"),
         };
-        wrong.extend(asked.into_iter().map(|((_, state), (outlines, parts))| {
+        wrong.extend(asked.into_iter().map(|((_, state), group)| {
+            let Group {
+                outlines,
+                parts,
+                is_rough,
+            } = group;
             let mut objects = outlines.concat();
             objects.sort_unstable();
-            let frame = self.leave_frame(&objects, &needed);
+            let frame = if is_rough {
+                let leave = self.leave(&objects, &needed);
+                format!("Dimensions or the drawing's frame: {leave}.")
+            } else {
+                self.leave_frame(&objects, &needed)
+            };
             // Marks on parts would become holes in them.
             let cut = self
                 .own_layer(&objects, &needed)
                 .map_or("move it to a layer that is set to Cut".into(), |layer| {
                     format!("set {layer} to Cut")
                 });
+            if state == "not closed" {
+                let whole = objects.iter().all(|&i| self.objects[i].selected);
+                let and = if whole { &cut } else { "select it too" };
+                let text = format!(
+                    "{} inside lines on {} that don't meet. A plate: close its corners and {and}. {frame}",
+                    lie(&parts),
+                    self.layers(&objects)
+                );
+                return self.about(&objects, text);
+            }
             let way = match state {
                 "from an earlier nest" => "Erase that nest, or move the parts away from it.".into(),
                 "can't be read" if self.is_drawn(objects[0]) => self.mend(objects[0]) + ".",
@@ -285,14 +368,28 @@ impl Drawing<'_> {
         if !wrong.is_empty() {
             return Err(wrong);
         }
-        let say = |((layer, _), (outlines, parts)): (_, (Vec<Vec<usize>>, _))| {
-            let layer: String = layer;
+        let say = |((layer, state), group): ((String, &str), Group)| {
+            let Group {
+                outlines, parts, ..
+            } = group;
             let what = match outlines.len() {
+                _ if state == "loose" => {
+                    format!("inside lines on layer {layer} that are left out.")
+                }
+                _ if state == "dimensions" => {
+                    format!("inside lines on layer {layer}, which are taken for dimensions.")
+                }
+                _ if state == "rough" => {
+                    let objects = outlines.concat();
+                    let are = if objects.len() == 1 { "is" } else { "are" };
+                    format!("inside {}, which {are} left out.", self.names(&objects))
+                }
                 1 => format!("inside an outline on layer {layer} that is left out."),
                 _ => format!("inside outlines on layer {layer} that are left out."),
             };
             let mut objects = outlines.concat();
             objects.sort_unstable();
+            objects.dedup();
             self.about(&objects, format!("{} {what}", lie(&parts)))
         };
         let stay = |(layer, rims): (&str, Vec<&Rim>)| {
@@ -305,6 +402,94 @@ impl Drawing<'_> {
         };
         let behind = behind.into_iter().filter(|(_, rims)| !rims.is_empty());
         Ok(said.into_iter().map(say).chain(behind.map(stay)).collect())
+    }
+
+    /// The open lines on layers whose name says that they are dimensions, but for those that close
+    /// to an outline by themselves.
+    pub fn dimensions(&self) -> BTreeSet<usize> {
+        let mut layers: BTreeMap<&str, Vec<(usize, &Curve)>> = BTreeMap::new();
+        for (i, curve) in self.curves.iter().enumerate() {
+            if let Some(curve) = curve.as_ref().filter(|c| !c.closed) {
+                let layer = self.objects[i].layer.as_str();
+                layers.entry(layer).or_default().push((i, curve));
+            }
+        }
+        layers.retain(|layer, _| says_dimension(layer) && !is_result(layer));
+        let mut taken = BTreeSet::new();
+        for lines in layers.values() {
+            let rings = rims::ringed(lines, GAPS[0]);
+            taken.extend(lines.iter().map(|(i, _)| *i).filter(|i| !rings.contains(i)));
+        }
+        taken
+    }
+
+    /// The loose lines of each layer that go round parts without meeting, and those parts.
+    fn loose_lines(
+        &self,
+        of: &dyn Fn(usize) -> bool,
+        rims: &[Rim],
+        parts: &[Inner],
+        band: f64,
+    ) -> (Vec<Rim>, Vec<Vec<usize>>) {
+        let met: BTreeSet<usize> = rims.iter().flat_map(|r| r.objects.clone()).collect();
+        let mut loose: BTreeMap<&str, (Vec<usize>, Vec<&Curve>)> = BTreeMap::new();
+        for (i, curve) in self.curves.iter().enumerate() {
+            let layer = self.objects[i].layer.as_str();
+            let Some(curve) = curve.as_ref().filter(|c| c.points.len() > 1 && !c.is_dot()) else {
+                continue;
+            };
+            if of(i) && !met.contains(&i) && !is_result(layer) {
+                let (objects, curves) = loose.entry(layer).or_default();
+                objects.push(i);
+                curves.push(curve);
+            }
+        }
+        let round = |(objects, curves): (Vec<usize>, Vec<&Curve>)| {
+            let round = gone_round(&curves, parts, band);
+            let points = || curves.iter().flat_map(|c| &c.points).copied();
+            (!round.is_empty()).then(|| (Rim::rough(objects, hull(points().collect())), round))
+        };
+        loose.into_values().filter_map(round).unzip()
+    }
+
+    /// Cut lines that go round outlines without meeting. One alone looks like a bend line, but the
+    /// advice to make it a mark would cost the plate.
+    pub fn not_closed(&self, chains: &[Vec<usize>], nested: &Nested, band: f64) -> Vec<Trouble> {
+        let Nested { loops, parent } = nested;
+        let outermost = (0..loops.len()).filter(|&i| parent[i].is_none());
+        let inner: Vec<Inner> = outermost.map(|i| loops[i].inner()).collect();
+        // An outline of lines on the same layer is whole.
+        let whole: BTreeSet<usize> = loops.iter().flat_map(|l| l.objects.clone()).collect();
+        let curve = |i: usize| {
+            let curve = self.curves[i].as_ref().filter(|c| !c.closed);
+            curve.filter(|_| !whole.contains(&i))
+        };
+        let mut lines: BTreeMap<&str, (Vec<usize>, bool)> = BTreeMap::new();
+        for chain in chains {
+            for &i in chain.iter().filter(|&&i| curve(i).is_some()) {
+                let (objects, alone) = lines.entry(&self.objects[i].layer).or_default();
+                objects.push(i);
+                *alone |= chain.len() == 1;
+            }
+        }
+        let needed: BTreeSet<usize> = chains.concat().into_iter().collect();
+        let say = |(layer, (mut objects, _)): (&str, (Vec<usize>, bool))| {
+            let curves: Vec<&Curve> = objects.iter().filter_map(|&i| curve(i)).collect();
+            let count = gone_round(&curves, &inner, band).len();
+            let more = if count == 1 { "" } else { "s" };
+            objects.sort_unstable();
+            let leave = self.leave(&objects, &needed);
+            let text = format!(
+                "Lines on layer {layer} go round {count} outline{more} but don't meet. A plate: close its corners. Dimensions or the drawing's frame: {leave}."
+            );
+            let trouble = Trouble {
+                first: true,
+                ..self.trouble(&objects, text)
+            };
+            (count > 0).then_some(trouble)
+        };
+        let alone = lines.into_iter().filter(|(_, (_, alone))| *alone);
+        alone.filter_map(say).collect()
     }
 
     /// Rings whose pieces have different roles: half a hole would stay behind or become a mark.
@@ -352,27 +537,37 @@ impl Drawing<'_> {
 
     /// A layer may be left out for the sake of the drawing's frame, and then for nothing else: what
     /// goes round parts must be the outermost of all, and no outline of the layer may lie in a part.
+    /// Loose lines are no outline, but they may be a frame round one.
     fn half_left_out(
         &self,
         around: &[(Rim, Vec<usize>)],
         behind: &BTreeMap<&str, Vec<&Rim>>,
         all: &[Rim],
+        unmet: &[Rim],
         band: f64,
     ) -> Vec<Notice> {
-        let left_out = |r: &&Rim| self.role(r.objects[0]) == Some(Role::LeaveOut);
+        let is_unmet = |r: &Rim| unmet.iter().any(|u| u.objects[0] == r.objects[0]);
+        let left_out = |r: &&Rim| self.role(r.objects[0]) == Some(Role::LeaveOut) && !is_unmet(r);
         let mut layers: BTreeMap<&str, Vec<&Rim>> = BTreeMap::new();
         for rim in around.iter().map(|(r, _)| r).filter(left_out) {
             let layer = self.objects[rim.objects[0]].layer.as_str();
             layers.entry(layer).or_default().push(rim);
         }
         let is_inner = |rim: &Rim| {
-            let mut wider = all.iter().filter(|o| o.width() > rim.width());
-            wider.any(|o| o.holds(&rim.ring, rim.bounds, band))
+            // A field between dimensions looks like a plate too, and may stay: it is named.
+            let mut wider = all.iter().chain(unmet).filter(|o| o.width() > rim.width());
+            !rim.is_rough && wider.any(|o| o.holds(&rim.ring, rim.bounds, band))
         };
         let check = |(layer, round): (&str, Vec<&Rim>)| {
-            let (inner, frame): (Vec<&Rim>, Vec<&Rim>) =
+            let (inner, mut frame): (Vec<&Rim>, Vec<&Rim>) =
                 round.into_iter().partition(|r| is_inner(r));
-            let holes = &behind[layer][..];
+            let on_it = |r: &&Rim| self.objects[r.objects[0]].layer == layer;
+            frame.extend(unmet.iter().filter(on_it));
+            // Arrows and boxes are no holes.
+            let holes = match says_dimension(layer) {
+                true => &[],
+                false => &behind[layer][..],
+            };
             let count = inner.len() + holes.len();
             if count == 0 {
                 return None;

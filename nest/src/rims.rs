@@ -1,6 +1,7 @@
 //! Lines that go round something: closed ones, and ones that nearly close.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use crate::loose::Inner;
 use crate::shape::{Curve, JOIN, P, area, far, lies};
 
 /// Ends this far apart, in mm, may still be meant to meet.
@@ -11,15 +12,26 @@ pub struct Rim {
     pub objects: Vec<usize>,
     pub ring: Vec<P>,
     pub bounds: [f64; 4],
+    /// Lines whose ends are too far apart to be meant to meet, as far as anybody can tell: a field
+    /// between dimensions looks like that too.
+    pub is_rough: bool,
 }
 
 impl Rim {
-    fn new(mut objects: Vec<usize>, ring: Vec<P>) -> Self {
+    pub fn new(mut objects: Vec<usize>, ring: Vec<P>) -> Self {
         objects.sort_unstable();
         Self {
             objects,
             bounds: nestbolt_core::curves::bounds(&ring),
             ring,
+            is_rough: false,
+        }
+    }
+
+    pub fn rough(objects: Vec<usize>, ring: Vec<P>) -> Self {
+        Self {
+            is_rough: true,
+            ..Self::new(objects, ring)
         }
     }
 
@@ -37,6 +49,25 @@ impl Rim {
         within && {
             let l = lies(&closed_path(ring), &self.ring, band);
             l.inside && !l.outside
+        }
+    }
+
+    /// How many corners it has: three for an arrow.
+    pub fn corners(&self, within: f64) -> usize {
+        let next = self.ring.iter().cycle().skip(1);
+        let pairs = self.ring.iter().zip(next);
+        pairs.filter(|(a, b)| far(**a, **b) > within).count()
+    }
+
+    pub fn is_round(&self, p: P) -> bool {
+        let [x0, y0, x1, y1] = self.bounds;
+        (x0..=x1).contains(&p[0]) && (y0..=y1).contains(&p[1])
+    }
+
+    pub fn inner(&self) -> Inner<'_> {
+        Inner {
+            ring: &self.ring,
+            bounds: self.bounds,
         }
     }
 
@@ -170,7 +201,23 @@ impl Chains {
     }
 }
 
-/// `gaps`: how far apart ends may be that are meant to meet, from fine to coarse. `open`: what
+/// The lines that close to a ring by themselves, each end meeting one other and no more.
+pub fn ringed(curves: &[(usize, &Curve)], within: f64) -> BTreeSet<usize> {
+    let open: Vec<(usize, &Curve)> = (curves.iter().copied())
+        .filter(|(_, c)| c.points.len() > 1 && !c.closed && !c.is_dot())
+        .collect();
+    let shapes: Vec<&Curve> = open.iter().map(|(_, c)| *c).collect();
+    let lines = chains(&shapes, within);
+    let is_ring = |chain: &&Vec<usize>| {
+        let mut ends = chain.iter().flat_map(|&n| lines.ends[n]);
+        ends.all(|p| lines.meeting(p) == 2) && area(&lines.walk(chain, &shapes)) > within * JOIN
+    };
+    let rings = lines.chains.iter().filter(is_ring);
+    rings.flatten().map(|&n| open[n].0).collect()
+}
+
+/// `gaps`: how far apart ends may be that are meant to meet, from fine to coarse, two of them at
+/// least: beyond the second an outline is rough. `open`: what
 /// share of its length may be missing from a line that still counts as going round.
 pub fn rims(curves: &[(usize, &Curve)], gaps: &[f64], open: f64) -> Vec<Rim> {
     let (closed, mut left): (Vec<_>, Vec<_>) = curves
@@ -201,7 +248,12 @@ pub fn rims(curves: &[(usize, &Curve)], gaps: &[f64], open: f64) -> Vec<Rim> {
             let Some(ring) = ring.filter(|r| r.len() > 2 && area(r) > gap * JOIN) else {
                 continue;
             };
-            found.push(Rim::new(chain.iter().map(|&i| left[i].0).collect(), ring));
+            let objects = chain.iter().map(|&i| left[i].0).collect();
+            found.push(if gap > gaps[1] {
+                Rim::rough(objects, ring)
+            } else {
+                Rim::new(objects, ring)
+            });
             chain.iter().for_each(|&i| taken[i] = true);
         }
         let mut taken = taken.into_iter();
