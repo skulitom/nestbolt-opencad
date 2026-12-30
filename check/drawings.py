@@ -462,6 +462,132 @@ def reviewed():
     make('no_units_inches', d, (48, 24), 'the drawing names no unit; the person answers inches', gap=.125, margin=.25, extra={'units_answer': 'in'})
 
 
+def asking():
+    """Pockets and outlines that don't close: what can be read in two ways is asked, and what can't is not."""
+    def all_of(*groups):
+        return {'outcome': 'refuse', 'must_name': [], 'must_name_one_of': [list(g) for g in groups], 'why': 'the plugin must ask what each of these layers is'}
+
+    def sound(d, x, layer, holes):
+        d.part('sound', [d.rect(x, 0, 90, 60, layer), d.circle(x + 20, 20, 5, holes)], holes=1)
+
+    for name, holes, pockets, guess in (('pocket_named', 'HOLES', 'POCKET', ask('PLATE')), ('pocket_plain', 'L1', 'L2', all_of(['layer:PLATE'], ['layer:L1'], ['layer:L2']))):
+        d = Drawing(PLATE=7, **{holes: 1, pockets: 4})
+        o, hs = d.rect(0, 0, 200, 120, 'PLATE'), [d.circle(20, 20, 5, holes), d.circle(180, 100, 5, holes)]
+        d.part('plate', [o, hs], [d.poly(rounded(60, 30, 90, 60, 8, 8, 8, 8), pockets)], holes=2)
+        make(name, d, (600, 400), f'two holes on {holes} and a pocket on {pockets}, which only goes along as a mark', layers={'PLATE': 'cut', holes: 'cut', pockets: 'mark'}, guess=guess)
+
+    corners = {'corners_missing': [((14, 0), (186, 0)), ((200, 14), (200, 106)), ((186, 120), (14, 120)), ((0, 106), (0, 14))],
+               'side_missing': [((0, 0), (200, 0)), ((200, 0), (200, 120)), ((0, 120), (0, 0))]}
+    for name, sides in corners.items():
+        for end, role in (('', 'cut'), ('_as_mark', 'mark')):
+            d = Drawing(PLATE=7, CUT=1)
+            ls = [d.line(a, b, 'PLATE') for a, b in sides]
+            d.circle(40, 40, 8), d.circle(150, 70, 14)
+            sound(d, 260, 'CUT', 'CUT')
+            make(name + end, d, (600, 400), f'an outline that does not close ({name.replace("_", " ")}), set to {role}: its two holes must not be nested as discs', 'refuse', layers={'PLATE': role, 'CUT': 'cut'},
+                 must_name_one_of=[['layer:PLATE', *H(*ls)]], guess=ask('PLATE', handles=H(*ls)))
+
+    d = Drawing(FRAME=8, CUT=1)
+    for i in range(3):
+        d.part(f'B{i + 1}', [d.rect(i * 130, 0, 100, 60 + 5 * i), d.circle(i * 130 + 30, 30, 6)], holes=1)
+    a, b, x, y, g = -30, -50, 400, 110, 20
+    [d.line(p, q, 'FRAME') for p, q in (((a + g, b), (x - g, b)), ((x, b + g), (x, y - g)), ((x - g, y), (a + g, y)), ((a, y - g), (a, b + g)))]
+    make('frame_corners_missing', d, (500, 400), 'a frame of four lines that do not meet, round three plates, left out by the person', layers={'FRAME': 'leave', 'CUT': 'cut'}, guess=ask('FRAME'))
+
+    d = Drawing(CUT=1, DIM=3, CENTER=5, TITLE=8)
+    hs = [(40, 40, 10), (150, 70, 14)]
+    centre = [d.line(p, q, 'CENTER') for x, y, r in hs for p, q in (((x - r - 4, y), (x + r + 4, y)), ((x, y - r - 4), (x, y + r + 4)))]
+    d.part('plate', [d.rect(0, 0, 200, 120), [d.circle(*h) for h in hs]], centre, holes=2)
+    dims = [d.line(p, q, 'DIM') for p, q in (((0, -3), (0, -22)), ((200, -3), (200, -22)), ((0, -18), (200, -18)), ((-3, 0), (-22, 0)), ((-3, 120), (-22, 120)), ((-18, 0), (-18, 120)))]
+    title = [d.line(p, q, 'TITLE') for p, q in (((240, 0), (360, 0)), ((240, 0), (240, 40)), ((240, 20), (360, 20)))]
+    make('dimensions_two_sides', d, (600, 400), 'exploded dimensions on two sides, centre lines through the holes and the lines of a title block beside the plate: nothing goes round it, so nothing is asked',
+         layers={'CUT': 'cut', 'DIM': 'mark', 'CENTER': 'mark', 'TITLE': 'mark'}, left_out=H(*dims, *title), guess={'outcome': 'nest'})
+
+
+def dimensioned():
+    """Dimensions taken apart to lines, with and without a frame, and shapes on a second layer in a part whose holes are on its own."""
+    def sheet(d, nx, ny, dims, frame):
+        """Plates with a hole each, its distance from the left and from below drawn as plain lines."""
+        for i in range(nx * ny):
+            x, y = 150 * (i % nx), 110 * (i // nx)
+            d.part(f'P{i + 1}', [d.rect(x, y, 120, 80), d.circle(x + 90, y + 60, 5 + i / 2)], holes=1)
+            for p, q in (((x, y - 10), (x + 90, y - 10)), ((x, y - 11), (x, y - 2)), ((x + 90, y - 11), (x + 90, y - 2)), ((x - 10, y), (x - 10, y + 60)), ((x - 11, y), (x - 2, y)), ((x - 11, y + 60), (x - 2, y + 60))):
+                d.line(p, q, dims)
+        if frame:
+            d.rect(-60, -60, 150 * nx + 100, 110 * ny + 100, 'FRAME')
+
+    for name, nx, ny, dims, frame, role in (('framed_dimensions', 2, 2, 'DIM', True, 'mark'), ('framed_dimensions_left', 2, 2, 'DIM', True, 'leave'), ('framed_dimensions_plain', 3, 2, 'A1', True, 'leave'), ('dimensions_many', 4, 3, 'A1', False, 'leave')):
+        d = Drawing(CUT=1, **{dims: 3}, **({'FRAME': 8} if frame else {}))
+        sheet(d, nx, ny, dims, frame)
+        lines = [e for e in d.m if e.dxf.layer == dims]
+        make(name, d, (900, 600), f'{nx * ny} plates, their dimensions as lines on {dims}, set to {role}' + (', in a frame that is left out' if frame else '') + ': all of them are nested',
+             layers={'CUT': 'cut', dims: role, **({'FRAME': 'leave'} if frame else {})}, copies=2, left_out=H(*lines) if role == 'mark' else [], guess=ask('FRAME', dims) if frame else None)
+
+    d = Drawing(CUT=1, A1=3, FRAME=8)
+    sheet(d, 2, 2, 'A1', False)
+    for e in [e for e in d.m if e.dxf.layer == 'A1']:
+        d.m.delete_entity(e)
+    [d.line(p, q, 'A1') for p, q in (((0, -20), (270, -20)), ((290, 0), (290, 190)), ((0, 210), (270, 210)), ((-20, 0), (-20, 190)))]
+    d.rect(-60, -60, 400, 320, 'FRAME')
+    make('framed_overall', d, (900, 600), 'overall sizes on all four sides of a group, in a frame: both layers left out', layers={'CUT': 'cut', 'A1': 'leave', 'FRAME': 'leave'}, guess=ask('FRAME', 'A1'))
+
+    for name, inner in (('pocket_beside_own_holes', 'A'), ('kiss_cut', 'KISS CUT')):
+        d = Drawing(**{inner: 4, 'HOLES': 1})
+        holes = '0' if inner == 'A' else 'HOLES'
+        d.part('plate', [d.rect(0, 0, 400, 200, '0'), d.circle(20, 20, 5, holes), d.circle(380, 180, 5, holes)], [d.rect(100, 40, 200, 120, inner)], holes=2)
+        d.part('small', [d.rect(450, 0, 80, 60, '0')])
+        layers = {'0': 'cut', inner: 'mark', **({'HOLES': 'cut'} if holes == 'HOLES' else {})}
+        make(name, d, (450, 400), f'a closed shape on {inner} that is not cut through: the small plate must not land inside it', layers=layers, copies=1,
+             guess={'outcome': 'refuse', 'must_name': [], 'must_name_one_of': [['layer:0'], ['layer:' + inner]], 'why': f'the plugin must ask what {inner} is'})
+
+    d = Drawing(CUT=1, POCKET=4)
+    d.part('front', [d.rect(0, 0, 200, 150)])
+    d.part('pocket A', [d.poly(rounded(240, 0, 90, 80, 10, 10, 0, 0), 'POCKET')])
+    d.part('pocket B', [d.rect(240, 100, 90, 40, 'POCKET')])
+    make('pocket_pieces', d, (600, 400), 'pieces of a bag, two of them called POCKET: they are parts and none stays behind', layers={'CUT': 'cut', 'POCKET': 'cut'}, guess={'outcome': 'nest'})
+
+
+def named_like_dimensions():
+    """Plates of lines on a layer whose name can mean dimensions, plates whose lines all but meet, and real dimensions with arrows."""
+    def box(d, x, y, w, h, layer, gap=0.0):
+        q = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+        step = lambda a, b: tuple((n > m) - (n < m) for m, n in zip(a, b))
+        return [d.line(tuple(m + gap / 2 * s for m, s in zip(a, step(a, b))), tuple(n - gap / 2 * s for n, s in zip(b, step(a, b))), layer) for a, b in zip(q, q[1:] + q[:1])]
+
+    for name, chosen in (('side_named_cote', True), ('side_named_cote_not_selected', False)):
+        d = Drawing(**{'COTE GAUCHE': 1, 'TROUS': 3, 'DESSUS': 5})
+        side = box(d, 0, 0, 600, 400, 'COTE GAUCHE')
+        d.part('side', [side, [d.circle(x, y, 17.5, 'TROUS') for x in (60, 540) for y in (60, 340)]], holes=4)
+        d.part('top', [d.rect(700, 0, 500, 300, 'DESSUS')])
+        if chosen:
+            make(name, d, (1300, 900), 'COTE GAUCHE is the left side of a cupboard, drawn as four lines: a plate with four holes, and no dimension', layers={'COTE GAUCHE': 'cut', 'TROUS': 'cut', 'DESSUS': 'cut'}, copies=1, guess=ask('COTE GAUCHE', handles=H(*side)))
+        else:
+            make(name, d, (1300, 900), 'the four lines of the plate are not selected: its holes must not be nested as discs', 'refuse', layers={'TROUS': 'cut', 'DESSUS': 'cut'}, copies=1,
+                 select=[e.dxf.handle for e in d.m if e not in side], must_name_one_of=[['layer:COTE GAUCHE', *H(*side)]])
+
+    d = Drawing(HOLES=1)
+    lines = box(d, -40, -40, 700, 220, '0')
+    for i in range(3):
+        lines += box(d, 210 * i, 0, 180, 120, '0', gap=.02)
+        d.circle(210 * i + 30, 30, 8, 'HOLES'), d.circle(210 * i + 150, 90, 8, 'HOLES')
+    make('frame_and_plates_that_all_but_meet', d, (900, 600), 'the frame and three plates on layer 0, the ends of the plates 0.02 mm apart: leaving out layer 0 leaves the plates out too, so their holes must not be nested as discs', 'refuse',
+         layers={'0': 'leave', 'HOLES': 'cut'}, must_name_one_of=[['layer:0', *H(*lines)]], guess=ask('0', handles=H(*lines)))
+
+    d = Drawing(CUT=1, DIM=3)
+    for i in range(4):
+        x, y = 170 * (i % 2), 130 * (i // 2)
+        d.part(f'P{i + 1}', [d.rect(x, y, 120, 80), d.circle(x + 90, y + 60, 5 + i)], holes=1)
+        for a, b, u in (((x, y - 12), (x + 120, y - 12), (1, 0)), ((x - 12, y), (x - 12, y + 80), (0, 1))):
+            v = (u[1], u[0])
+            d.line(a, b, 'DIM')
+            for tip, s in ((a, 1), (b, -1)):
+                q = [tip] + [(tip[0] + 5 * s * u[0] + k * v[0], tip[1] + 5 * s * u[1] + k * v[1]) for k in (.9, -.9)]
+                [d.line(m, n, 'DIM') for m, n in zip(q, q[1:] + q[:1])]
+                d.line((tip[0] - 3 * v[0], tip[1] - 3 * v[1]), (tip[0] + 9 * v[0], tip[1] + 9 * v[1]), 'DIM')
+    dims = [e for e in d.m if e.dxf.layer == 'DIM']
+    make('dimension_arrows', d, (700, 500), 'dimensions taken apart, with arrows of three lines each: four plates, and the arrows are neither plates nor holes', layers={'CUT': 'cut', 'DIM': 'leave'}, copies=2)
+
+
 def job32():
     """32 different parts as a workshop's drawing has them: frame, notes, part numbers, bend lines, holes and slots on layers of their own."""
     r = random.Random(259)
@@ -548,6 +674,9 @@ def main(folder=OUT, names=()):
     ALL.clear()
     small()
     reviewed()
+    asking()
+    dimensioned()
+    named_like_dimensions()
     job32()
     workshop()
     os.makedirs(folder, exist_ok=True)

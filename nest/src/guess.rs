@@ -3,15 +3,12 @@
 //! where a layer goes round another one's outlines there is no guess, and the person chooses.
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::loose::{Inner, gone_round};
+use crate::names::{says_cut, says_dimension, says_mark, says_pocket};
 use crate::parts::is_result;
-use crate::rims::{Rim, rims};
-use crate::shape::{Curve, curve, far, middle_of, moved_by};
+use crate::rims::{Rim, rims, ringed};
+use crate::shape::{Curve, P, curve, far, middle_of, moved_by};
 use crate::{Geometry, Object, Role};
-
-/// Parts of names that say that a layer is not cut through, in small letters.
-const MARKS: [&str; 9] = [
-    "bend", "fold", "bieg", "kant", "mark", "grav", "etch", "score", "scribe",
-];
 
 /// Why there is no guess for a layer, and what the person has to know to choose.
 #[derive(Debug, Clone, PartialEq)]
@@ -79,9 +76,13 @@ struct Outline<'a> {
     rim: Rim,
 }
 
-pub fn says_mark(layer: &str) -> bool {
-    let layer = layer.to_lowercase().replace("sketch", "");
-    MARKS.iter().any(|w| layer.contains(w))
+/// Lines of one layer that close to nothing.
+#[derive(Default)]
+struct Loose<'a> {
+    objects: Vec<usize>,
+    curves: Vec<&'a Curve>,
+    /// How many outlines of other layers they go round.
+    others: usize,
 }
 
 /// For each layer its probable role, or why nobody can say. Only what is selected decides it.
@@ -122,6 +123,20 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
     for (i, c) in &curves {
         let key = (objects[*i].layer.as_str(), selected(i));
         lines.entry(key).or_default().push((*i, c));
+    }
+    // Dimensions lie side by side and look like fields, or like something round a plate. Of the
+    // lines on their layers only those count that close to an outline by themselves.
+    let mut dimensions: BTreeSet<&str> = BTreeSet::new();
+    let mut dimensioned: BTreeSet<&str> = BTreeSet::new();
+    for ((layer, selected), lines) in &mut lines {
+        if says_dimension(layer) {
+            let (rings, before) = (ringed(lines, gaps[0]), lines.len());
+            lines.retain(|(i, c)| c.closed || rings.contains(i));
+            dimensions.insert(layer);
+            if *selected && lines.len() < before {
+                dimensioned.insert(layer);
+            }
+        }
     }
     let mut all: Vec<Outline> = vec![];
     let mut open: [Vec<(usize, &Curve)>; 2] = Default::default();
@@ -182,6 +197,54 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
             nested.entry(&objects[i].layer).or_default().insert(i);
         }
     }
+    // The smallest outline round each one.
+    let sound = |n: usize| all[n].selected && all[n].read;
+    let mut around: Vec<Option<usize>> = vec![None; all.len()];
+    for outer in (0..all.len()).filter(|&n| sound(n)) {
+        for &n in held[outer].iter().filter(|&&n| sound(n)) {
+            let width = |n: usize| all[n].rim.width();
+            if around[n].is_none_or(|a| width(outer) < width(a)) {
+                around[n] = Some(outer);
+            }
+        }
+    }
+    // The layers of what lies directly in an outline, its own too.
+    let mut within: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
+    for (n, outline) in all.iter().enumerate().filter(|(_, o)| !o.layer.is_empty()) {
+        if let Some(outer) = around[n] {
+            within.entry(outer).or_default().insert(outline.layer);
+        }
+    }
+    // The loose lines of a layer, and the outermost outlines that they go round.
+    let outermost: Vec<&Outline> = (0..all.len())
+        .filter(|&n| sound(n) && around[n].is_none())
+        .map(|n| &all[n])
+        .collect();
+    let inner: Vec<Inner> = outermost.iter().map(|o| o.rim.inner()).collect();
+    let mut loose: BTreeMap<(&str, bool), Loose> = BTreeMap::new();
+    for (selected, lines) in [(false, &open[0]), (true, &open[1])] {
+        for (i, c) in lines {
+            let key = (objects[*i].layer.as_str(), selected);
+            let loose = loose.entry(key).or_default();
+            loose.objects.push(*i);
+            loose.curves.push(*c);
+        }
+    }
+    for ((layer, _), loose) in &mut loose {
+        let round = gone_round(&loose.curves, &inner, gaps[0]);
+        let round: Vec<&Outline> = round.into_iter().map(|n| outermost[n]).collect();
+        let foreign = round.iter().filter(|o| o.layer != *layer);
+        loose.others = foreign.count();
+        let lines = loose.objects.iter().filter(|_| !round.is_empty());
+        for &i in round.iter().flat_map(|o| &o.rim.objects).chain(lines) {
+            nested.entry(&objects[i].layer).or_default().insert(i);
+        }
+    }
+    let text = |o: &Object| match o.geometry {
+        Geometry::Text { at, .. } => Some([at[0] - origin[0], at[1] - origin[1]]),
+        _ => None,
+    };
+    let texts: Vec<P> = objects.iter().filter_map(text).collect();
     let is_line = |i: &usize| matches!(objects[*i].geometry, Geometry::Line { .. });
     let guess = |layer: &str| {
         let own: Vec<usize> = (0..all.len())
@@ -206,6 +269,21 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
             }
             others += outer.len();
         }
+        let in_two =
+            |n: &&usize| around[**n].is_some_and(|a| all[a].layer != layer && within[&a].len() > 1);
+        let is_in_one = own.iter().any(|&n| around[n].is_some());
+        let unclear: Vec<&Rim> = own.iter().filter(in_two).map(|&n| &all[n].rim).collect();
+        // Among dimension lines, what lies in a part and is neither an arrow nor round a number.
+        let strange: Vec<&Rim> = (own.iter())
+            .filter(|&&n| dimensioned.contains(layer) && around[n].is_some())
+            .map(|&n| &all[n].rim)
+            .filter(|rim| rim.corners(gaps[0]) != 3 && !texts.iter().any(|t| rim.is_round(*t)))
+            .collect();
+        let unclear = if strange.is_empty() {
+            unclear
+        } else {
+            strange.clone()
+        };
         let own: Vec<&Rim> = own.into_iter().map(|n| &all[n].rim).collect();
         let closed: usize = own.iter().map(|r| r.objects.len()).sum();
         let has_open = lines.get(&(layer, true)).map_or(0, Vec::len) > closed;
@@ -235,7 +313,9 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
             };
             let more = if others == 1 { "" } else { "s" };
             // A frame's layer may have its title on it, or a plate.
-            let frame = if own.len() > round.len() {
+            let frame = if dimensions.contains(layer) || round.iter().any(|r| r.is_rough) {
+                "Dimensions or the drawing's frame"
+            } else if own.len() > round.len() {
                 "Only the drawing's frame and title"
             } else {
                 "The drawing's frame"
@@ -249,13 +329,40 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
                 "{outline} on layer {layer} {go} round {others} other{more}. {frame}: choose Leave out. A plate with holes: choose Cut. Countersinks, grooves or bend lines: choose Mark."
             );
             doubt(&round, reason, text)
-        } else if own.is_empty() || says_mark(layer) {
+        } else if let Some(loose) = loose.get(&(layer, true)).filter(|l| l.others > 0) {
+            let others = loose.others;
+            let more = if others == 1 { "" } else { "s" };
+            let points = loose.curves.iter().flat_map(|c| &c.points).copied();
+            let [x0, y0, x1, y1] = nestbolt_core::curves::bounds(&points.collect::<Vec<_>>());
+            let dimensions = if own.is_empty() {
+                "Dimensions"
+            } else {
+                "Only dimensions"
+            };
+            Err(Doubt {
+                objects: loose.objects.clone(),
+                size: far([x0, y0], [x1, y1]),
+                reason: format!("Goes round {others} other{more} but isn't closed."),
+                text: format!(
+                    "Lines on layer {layer} go round {others} outline{more} but don't meet. A plate: close its corners. {dimensions} or the drawing's frame: choose Leave out."
+                ),
+            })
+        } else if own.is_empty()
+            || says_mark(layer)
+            || (says_pocket(layer) && is_in_one)
+            || (dimensioned.contains(layer) && strange.is_empty())
+        {
             Ok(Role::Mark)
         } else if let Some(rim) = own.iter().find(ring) {
             let text = format!(
                 "Lines on layer {layer} close to a ring inside an outline. Bend lines: choose Mark. An opening: choose Cut."
             );
             doubt(&[*rim], "Its lines close to a ring.".into(), text)
+        } else if !unclear.is_empty() && !says_cut(layer) {
+            let text = format!(
+                "Shapes on layer {layer} lie inside others. Parts or holes: choose Cut. Pockets or engravings: choose Mark."
+            );
+            doubt(&unclear, "Holes or pockets?".into(), text)
         } else {
             Ok(Role::Cut)
         }

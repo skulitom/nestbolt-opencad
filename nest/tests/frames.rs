@@ -94,7 +94,11 @@ fn a_sign_is_asked_about() {
         let s = guessed(&sign);
         let says = "The outline on layer PLATE goes round 4 others. The drawing's frame: choose Leave out. A plate with holes: choose Cut.";
         assert_eq!(asks(&sign, &s, &[says])[0].handles, ["P"]);
-        let cut = chosen(s.clone(), &[("PLATE", Role::Cut)]);
+        // The letters may be holes as well as an engraving; the holes are named.
+        let plate = chosen(s.clone(), &[("PLATE", Role::Cut)]);
+        let says = "Shapes on layer LETTERS lie inside others. Parts or holes: choose Cut. Pockets or engravings: choose Mark.";
+        assert_eq!(asks(&sign, &plate, &[says]).len(), 1);
+        let cut = chosen(plate, &[("LETTERS", Role::Cut)]);
         let deep = asks(
             &sign,
             &cut,

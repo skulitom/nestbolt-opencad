@@ -23,7 +23,7 @@ Each copy is made from your own objects, so an arc stays an arc. The copies are 
 A part cut without its hole costs a sheet, so the plugin stops and names the objects when something is not clear:
 
 - something lies inside a part and is not going with it, such as a hole you did not select, a block or a hatch;
-- an outline is open, or has a line that runs out and back;
+- an outline is open, has its corners missing, or has a line that runs out and back;
 - an outline goes round shapes on another layer: a frame or a plate with holes? You choose;
 - something to cut lies inside a hole. A countersink or an engraving goes on a layer of its own, set to **Mark**. A separate part has to be moved out;
 - two parts share an edge that is drawn once;
@@ -31,7 +31,11 @@ A part cut without its hole costs a sheet, so the plugin stops and names the obj
 
 **One case it can't see:** a frame and plain plates, all on one layer, look exactly like one big plate with holes. They are nested as one part, and only the line that says what it understood shows it ("1 part, 4 holes"). Put frames on a layer of their own. In the same way, if you choose **Leave out** for a layer that holds nothing but a plate's outline, its holes are nested as parts. The line then says "4 parts lie inside an outline on layer PLATE that is left out".
 
-Closed engravings and pockets look like cut-outs too. Put them on a layer of their own and set it to **Mark**.
+**Outlines with missing corners** are noticed if their lines are all on one layer and go most of the way round. If they are split over two layers, or a whole side is missing with its corners, the plugin may take the lines for marks and the plate's holes for parts. The number of parts in that line shows it.
+
+**Dimensions drawn as plain lines** can look like such an outline, and the plugin then asks. Choose **Leave out**. On layers with names such as DIM or COTE it takes open lines for dimensions without asking. If parts lie inside such lines, the panel says so before you place anything. So if a plate is drawn there, close its outline.
+
+Closed engravings and pockets look like cut-outs too. Put them on a layer of their own and check that it says **Mark**. The plugin knows names such as POCKET, RECESS or ENGRAVE. If a part holds shapes on two or more layers, its own among them, the plugin asks about each of the others whose name says nothing. If they are all on one layer, it takes them for holes unless the name says otherwise.
 
 If an object may stay behind, set its layer to **Leave out**. Every layout is checked before you can place it, and the last line counts the copies placed and names what was left out.
 
@@ -52,7 +56,7 @@ Check the outlines in your cutting software before you cut.
 
 ## Which versions
 
-Made for Open CAD Studio v2026.53. Older versions refuse it. It is meant to keep working in later ones, but no later one is out yet to try it in. Tried on Windows only. A workflow for Linux and macOS files is there, but it has not been run yet.
+Made for Open CAD Studio v2026.53. Older versions refuse it. It is meant to keep working in later ones, but no later one is out yet to try it in. Tried on Windows only. The Linux and macOS files are built with the same workflow, but nobody has loaded them yet.
 
 ## Build and test
 

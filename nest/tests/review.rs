@@ -158,7 +158,11 @@ fn an_outline_with_a_gap_does_not_let_its_holes_go() {
         // Only by hand.
         s.roles.insert("PLATE".into(), Role::LeaveOut);
         let prepared = prepare(&objects, &s).unwrap_or_else(|n| panic!("{n:?}"));
-        let says = "2 parts lie inside an outline on layer PLATE that is left out.";
+        let says = if gap > 0.1 {
+            "2 parts lie inside line 1, line 2 and 2 more on layer PLATE, which are left out."
+        } else {
+            "2 parts lie inside an outline on layer PLATE that is left out."
+        };
         assert_eq!(prepared.warnings[0].text, says);
     }
 }

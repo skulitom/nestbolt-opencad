@@ -6,7 +6,8 @@ use nestbolt_core::curves::contains;
 use nestbolt_validator::Polygon;
 
 use crate::dxf;
-use crate::guess::says_mark;
+use crate::loose::Inner;
+use crate::names::{says_mark, says_pocket};
 use crate::rims::{self, GAPS, chains, closed_path};
 use crate::shape::{Curve, JOIN, Lies, P, area, curve, far, kind, lies, middle_of, moved_by, same};
 use crate::{Geometry, Notice, Object, Role, Settings};
@@ -148,6 +149,15 @@ pub struct Loop {
     filled: bool,
     pub area: f64,
     pub bounds: [f64; 4],
+}
+
+impl Loop {
+    pub fn inner(&self) -> Inner<'_> {
+        Inner {
+            ring: &self.ring,
+            bounds: self.bounds,
+        }
+    }
 }
 
 /// Outlines, each with the smallest one that holds it.
@@ -412,7 +422,7 @@ impl Drawing<'_> {
     }
 
     /// How to leave objects behind.
-    fn leave(&self, objects: &[usize], needed: &BTreeSet<usize>) -> String {
+    pub fn leave(&self, objects: &[usize], needed: &BTreeSet<usize>) -> String {
         self.own_layer(objects, needed).map_or_else(
             || "move it to a layer of its own and leave that out".into(),
             |layer| format!("set {layer} to Leave out"),
@@ -583,11 +593,12 @@ impl Drawing<'_> {
         // An outline on the same layer must not become a mark with it.
         let layer = &self.objects[chain[0]].layer;
         let outline = |i: usize| &self.objects[i].layer == layer && self.is_cut(i) && !is_open(&i);
-        let mark = if says_mark(layer) || !(0..self.objects.len()).any(outline) {
-            format!("set {layer} to Mark")
-        } else {
-            "move it to a layer of its own and set that to Mark".into()
-        };
+        let mark =
+            if says_mark(layer) || says_pocket(layer) || !(0..self.objects.len()).any(outline) {
+                format!("set {layer} to Mark")
+            } else {
+                "move it to a layer of its own and set that to Mark".into()
+            };
         format!("A bend line or mark: {mark}. A cut: close it.")
     }
 
@@ -680,6 +691,10 @@ impl Drawing<'_> {
         let deep = self.too_deep(&nested);
         if !deep.is_empty() {
             return Err(deep);
+        }
+        let not_closed = self.not_closed(chains, &nested, band);
+        if !not_closed.is_empty() {
+            return Err(not_closed);
         }
         if !troubles.is_empty() {
             return Err(troubles);

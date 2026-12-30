@@ -736,8 +736,13 @@ fn a_true_answer_never_costs_a_part() {
         s.roles = guess_roles(&objects);
         for layer in ["A", "B", "C"] {
             let selected = objects.iter().any(|o| o.layer == layer && o.selected);
-            let truths: Vec<Role> = [('F', Role::LeaveOut), ('P', Role::Cut), ('S', Role::Mark)]
-                .into_iter()
+            let all = [
+                ('F', Role::LeaveOut),
+                ('P', Role::Cut),
+                ('H', Role::Cut),
+                ('S', Role::Mark),
+            ];
+            let truths: Vec<Role> = (all.into_iter())
                 .filter(|(what, _)| has(layer, *what))
                 .map(|(_, role)| role)
                 .collect();
@@ -785,4 +790,153 @@ fn a_true_answer_never_costs_a_part() {
         }
     }
     assert!(nested > 300 && stopped > 300, "{nested} {stopped}");
+}
+
+/// Plates of any size, turned any way, whose four sides don't meet or of which one is missing, with
+/// holes in them, among whole plates. Whatever the person chooses for them, no hole is nested by
+/// itself unless they are left out, and then that is said.
+#[test]
+fn open_plates_never_lose_their_holes() {
+    let r = &mut Random(47);
+    let mut asked = 0;
+    for n in 0..500 {
+        let between = |r: &mut Random, a: f64, b: f64| a + (b - a) * r.below(1000) as f64 / 999.0;
+        let (w, h) = (between(r, 60.0, 500.0), between(r, 60.0, 300.0));
+        let gap = between(r, 0.0, 0.2) * f64::min(w, h);
+        let ends = [
+            ([gap, 0.0], [w - gap, 0.0]),
+            ([w, gap], [w, h - gap]),
+            ([w - gap, h], [gap, h]),
+            ([0.0, h - gap], [0.0, gap]),
+        ];
+        // A missing side leaves corners that meet, or none.
+        let missing = if gap < 6.0 || r.below(2) == 0 {
+            r.below(4) as usize
+        } else {
+            4
+        };
+        let mut objects: Vec<Object> = (0..4)
+            .filter(|i| *i != missing)
+            .map(|i| line(&format!("L{i}"), "OUTER", ends[i].0, ends[i].1))
+            .collect();
+        for i in 0..2 + r.below(4) {
+            let radius = between(r, 2.0, 0.1 * f64::min(w, h));
+            let least = radius + 0.05 * f64::min(w, h) + 0.7 * gap;
+            let at = [between(r, least, w - least), between(r, least, h - least)];
+            objects.push(circle(&format!("H{i}"), "HOLES", at, radius));
+        }
+        let lines = 4 - usize::from(missing < 4);
+        for i in 0..r.below(3) {
+            let at = [w + 20.0 + 80.0 * i as f64, between(r, -100.0, 100.0)];
+            objects.push(rect(&format!("P{i}"), "HOLES", at, 60.0, 90.0));
+        }
+        let turn = between(r, 0.0, 360.0);
+        for o in &mut objects {
+            o.geometry = transform(&o.geometry, turn, [1000.0, -300.0]).unwrap();
+        }
+        let has_question = proposals(&objects)["OUTER"].role.is_err();
+        assert!(
+            has_question,
+            "{n}: {w} x {h}, gap {gap}, without {missing}: {objects:?}"
+        );
+        let selected = r.below(2) == 0;
+        objects[..lines]
+            .iter_mut()
+            .for_each(|o| o.selected = selected);
+        for role in [Role::Cut, Role::Mark] {
+            let s = settings(&[("OUTER", role), ("HOLES", Role::Cut)]);
+            let notices = parts_of(&objects, &s).expect_err("loose holes");
+            asked += usize::from(notices[0].text.contains("A plate: close its corners"));
+        }
+        let s = settings(&[("OUTER", Role::LeaveOut), ("HOLES", Role::Cut)]);
+        if let Ok(p) = prepare(&objects, &s) {
+            // Its corners meet nearly, or they don't.
+            let said = [
+                "on layer OUTER, which are left out",
+                "lines on layer OUTER that are left out",
+            ];
+            assert!(
+                said.iter().any(|s| p.understood.contains(s)),
+                "{}",
+                p.understood
+            );
+        }
+    }
+    assert!(asked > 600, "{asked}");
+}
+
+/// Whole plates in rows and columns with their dimensions on two sides, centre lines through their
+/// holes, bend lines and a title block: nothing goes round a plate, so nothing is asked.
+#[test]
+fn what_lies_beside_plates_is_a_mark() {
+    let r = &mut Random(53);
+    let mut wrong = vec![];
+    for n in 0..500 {
+        let between = |r: &mut Random, a: f64, b: f64| a + (b - a) * r.below(1000) as f64 / 999.0;
+        let mut objects = vec![];
+        // The dimensions of its neighbours may go round a plate, and only their name tells.
+        let alone = r.below(2) == 0;
+        let (columns, rows) = if alone {
+            (1, 1)
+        } else {
+            (1 + r.below(4), 1 + r.below(3))
+        };
+        let dims = ["DIM", "A1"][usize::from(alone)];
+        let opposite = r.below(3) == 0;
+        let (off, room) = (between(r, 8.0, 25.0), between(r, 30.0, 80.0));
+        let mut add = |layer: &str, a: P, b: P| {
+            let handle = format!("X{}", objects.len());
+            objects.push(line(&handle, layer, a, b));
+        };
+        let mut plates = vec![];
+        for (i, j) in (0..columns).flat_map(|i| (0..rows).map(move |j| (i, j))) {
+            let (w, h) = (between(r, 80.0, 250.0), between(r, 80.0, 200.0));
+            let [x, y] = [(250.0 + room) * i as f64, (200.0 + room) * j as f64];
+            plates.push(rect(&format!("P{i}{j}"), "CUT", [x, y], w, h));
+            let (past, near) = (off + 3.0, 2.0);
+            // Below, and to the left or above, and a little longer than the plate.
+            add(dims, [x - 1.0, y - off], [x + w + 1.0, y - off]);
+            add(dims, [x, y - near], [x, y - past]);
+            add(dims, [x + w, y - near], [x + w, y - past]);
+            if opposite {
+                add(dims, [x - 1.0, y + h + off], [x + w + 1.0, y + h + off]);
+                add(dims, [x, y + h + near], [x, y + h + past]);
+                add(dims, [x + w, y + h + near], [x + w, y + h + past]);
+            } else {
+                add(dims, [x - off, y], [x - off, y + h]);
+                add(dims, [x - near, y], [x - past, y]);
+                add(dims, [x - near, y + h], [x - past, y + h]);
+            }
+            let at = [
+                x + between(r, 15.0, w - 15.0),
+                y + between(r, 15.0, h - 15.0),
+            ];
+            plates.push(circle(&format!("H{i}{j}"), "HOLES", at, 8.0));
+            let by = between(r, 10.0, 150.0);
+            add("AXIS", [at[0] - by, at[1]], [at[0] + by, at[1]]);
+            add("AXIS", [at[0], at[1] - by], [at[0], at[1] + by]);
+            let at = x + between(r, 10.0, w - 10.0);
+            add("K", [at, y], [at, y + h]);
+        }
+        let end = (250.0 + room) * columns as f64;
+        for i in 0..5 {
+            add(
+                "TITLE",
+                [end, 10.0 * f64::from(i)],
+                [end + 120.0, 10.0 * f64::from(i)],
+            );
+        }
+        add("TITLE", [end, 0.0], [end, 40.0]);
+        objects.extend(plates);
+        let turn = between(r, 0.0, 360.0);
+        for o in &mut objects {
+            o.geometry = transform(&o.geometry, turn, [0.0, 0.0]).unwrap();
+        }
+        for (layer, p) in proposals(&objects) {
+            if !["CUT", "HOLES"].contains(&layer.as_str()) && p.role != Ok(Role::Mark) {
+                wrong.push((n, columns, rows, opposite, layer));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} {wrong:?}", wrong.len());
 }
