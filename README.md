@@ -33,7 +33,7 @@ A part cut without its hole costs a sheet, so the plugin stops and names the obj
 
 **Outlines with missing corners** are noticed if their lines are all on one layer and go most of the way round. If they are split over two layers, or a whole side is missing with its corners, the plugin may take the lines for marks and the plate's holes for parts. The number of parts in that line shows it.
 
-**Dimensions drawn as plain lines** can look like such an outline, and the plugin then asks. Choose **Leave out**. On layers with names such as DIM or COTE it takes open lines for dimensions without asking. If parts lie inside such lines, the panel says so before you place anything. So if a plate is drawn there, close its outline.
+**Dimensions drawn as plain lines** can look like such an outline, and the plugin then asks. Choose **Leave out**. On layers with names such as DIM or COTE it takes open lines for dimensions without asking. If parts lie inside such lines, the panel says so before you place anything. If a plate is drawn there, put it on another layer.
 
 Closed engravings and pockets look like cut-outs too. Put them on a layer of their own and check that it says **Mark**. The plugin knows names such as POCKET, RECESS or ENGRAVE. If a part holds shapes on two or more layers, its own among them, the plugin asks about each of the others whose name says nothing. If they are all on one layer, it takes them for holes unless the name says otherwise.
 

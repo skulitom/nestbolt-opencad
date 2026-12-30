@@ -121,6 +121,8 @@ fn what_is_taken_for_dimensions_is_told() {
                     "{}",
                     understood(&objects, &s)
                 );
+                let prepared = prepare(&objects, &s).unwrap();
+                assert_eq!(prepared.warnings[0].handles, ["L0", "L1", "L2", "L3"]);
                 // One sentence is enough where the person leaves them out.
                 s.roles.insert(name.into(), Role::LeaveOut);
                 let says = format!(
@@ -288,8 +290,7 @@ fn holes_among_dimensions_are_asked_about() {
             _ => four("X", "COTES", [60.0, 60.0], 12.0, 12.0, 0.0),
         });
         let q = proposals(&objects)["COTES"].role.clone().unwrap_err();
-        let reasons = ["Holes or pockets?", "Its lines close to a ring."];
-        assert_eq!(q.reason, reasons[hole / 2]);
+        assert_eq!(q.reason, "Parts or dimensions?");
         assert!(q.outlines.iter().all(|h| h.starts_with('X')), "{q:?}");
         // With a number in it, it is a box.
         objects.push(text("Y", "0", [62.0, 62.0]));
@@ -297,10 +298,133 @@ fn holes_among_dimensions_are_asked_about() {
     }
 }
 
-/// Two rows of dimensions below a plate and to its left, all their ends meeting at its corners: a
-/// net, and the box round it holds the plate.
+/// Plates of lines that all but meet: an opening that nearly touches the edge, and a contour of many
+/// short pieces.
 #[test]
-fn dimensions_whose_ends_meet_go_round_nothing() {
+fn an_opening_near_the_edge_of_dimensions_is_told() {
+    let names = ["COTE GAUCHE", "OUTER DIMENSION"];
+    let told = |mut objects: Vec<Object>, name: &str| {
+        objects.push(rect("S", "DESSUS", [2000.0, 0.0], 500.0, 300.0));
+        for selected in [true, false] {
+            let lines = objects.iter_mut().filter(|o| o.layer == name);
+            lines.for_each(|o| o.selected = selected);
+            let prepared =
+                prepare(&objects, &guessed(&objects)).unwrap_or_else(|n| panic!("{n:?}"));
+            let says = format!(
+                "1 part lies inside lines on layer {name}, which are taken for dimensions."
+            );
+            assert!(
+                prepared.understood.ends_with(&says),
+                "{}",
+                prepared.understood
+            );
+        }
+    };
+    for name in names {
+        for gap in [0.05, 0.3, 2.0] {
+            let mut objects = four("L", name, [0.0, 0.0], 900.0, 500.0, gap / 2.0);
+            objects.push(rect("H", "TROUS", [5.0, 5.0], 890.0, 300.0));
+            told(objects, name);
+        }
+        for pieces in [24, 60, 120] {
+            let at = |k: f64| {
+                let turn = k / f64::from(pieces) * std::f64::consts::TAU;
+                let radius = 300.0 + 40.0 * (3.0 * turn).sin();
+                [radius * turn.cos(), radius * turn.sin()]
+            };
+            let piece = |k: i32| {
+                let (a, b) = (at(f64::from(k)), at(f64::from(k + 1)));
+                let long = (b[0] - a[0]).hypot(b[1] - a[1]);
+                let by = [0, 1].map(|n| 0.15 * (b[n] - a[n]) / long);
+                line(
+                    &format!("L{k}"),
+                    name,
+                    [a[0] + by[0], a[1] + by[1]],
+                    [b[0] - by[0], b[1] - by[1]],
+                )
+            };
+            let mut objects: Vec<Object> = (0..pieces).map(piece).collect();
+            objects.push(circle("H", "TROUS", [0.0, 0.0], 200.0));
+            told(objects, name);
+        }
+    }
+}
+
+/// Two sides of a plate without its corners look like fields with the dimensions beside them. All
+/// four of them go round the holes nevertheless.
+#[test]
+fn sides_that_are_dimensioned_are_still_sides() {
+    let mut objects = panel("COTES", 10.0);
+    for (n, (y, away)) in [(0.0, -1.0), (120.0, 1.0)].into_iter().enumerate() {
+        let (from, to) = (y + 0.5 * away, y + 20.0 * away);
+        let lines = [
+            ([10.0, from], [10.0, to]),
+            ([10.0, to], [190.0, to]),
+            ([190.0, to], [190.0, from]),
+        ];
+        for (k, (a, b)) in lines.into_iter().enumerate() {
+            objects.push(line(&format!("D{n}{k}"), "COTES", a, b));
+        }
+    }
+    let said = understood(&objects, &guessed(&objects));
+    let says = "2 parts lie inside lines on layer COTES, which are taken for dimensions.";
+    assert!(said.ends_with(says), "{said}");
+}
+
+/// A plate without holes beside dimensions on its layer.
+#[test]
+fn a_plain_plate_among_dimensions_is_asked_about() {
+    let plates = [
+        vec![rect("X", "COTES", [500.0, 0.0], 90.0, 60.0)],
+        four("X", "COTES", [500.0, 0.0], 90.0, 60.0, 0.0),
+        vec![circle("X", "COTES", [500.0, 0.0], 40.0)],
+    ];
+    for plate in plates {
+        for place in [0.0, 40.0] {
+            let objects = [dimensioned("COTES", true, place), plate.clone()].concat();
+            let q = proposals(&objects)["COTES"].role.clone().unwrap_err();
+            assert_eq!(q.reason, "Parts or dimensions?");
+            assert_eq!(
+                q.text,
+                "Layer COTES has closed shapes among its lines. Parts or holes: choose Cut. Dimensions: choose Leave out."
+            );
+            assert!(q.outlines.iter().all(|h| h.starts_with('X')), "{q:?}");
+            let roles =
+                |role| settings(&[("CUT", Role::Cut), ("HOLES", Role::Cut), ("COTES", role)]);
+            assert_eq!(
+                parts_of(&objects, &roles(Role::LeaveOut)).unwrap(),
+                ["P H", "Q"]
+            );
+            // As a cut the lines are in the way, and every text says where to put them.
+            let notices = parts_of(&objects, &roles(Role::Cut)).unwrap_err();
+            for notice in &notices {
+                assert!(notice.text.contains("to a layer of "), "{}", notice.text);
+            }
+            let mut moved = objects.clone();
+            let lines = moved
+                .iter_mut()
+                .filter(|o| o.layer == "COTES" && !o.handle.starts_with('X'));
+            lines.for_each(|o| o.layer = "DIM".into());
+            let mut s = roles(Role::Cut);
+            s.roles.insert("DIM".into(), Role::LeaveOut);
+            assert_eq!(parts_of(&moved, &s).unwrap().len(), 3);
+        }
+    }
+    // With nothing but dimensions on it, a layer that was set to Cut is best left out.
+    let objects = dimensioned("COTES", false, 0.0);
+    let s = settings(&[
+        ("CUT", Role::Cut),
+        ("HOLES", Role::Cut),
+        ("COTES", Role::Cut),
+    ]);
+    let text = &parts_of(&objects, &s).unwrap_err()[0].text;
+    assert!(text.contains("Dimensions: "), "{text}");
+}
+
+/// Two rows of dimensions below a plate and to its left, all their ends meeting at its corners: a
+/// net, and the box round it holds the plate. Nothing is asked and nothing stops.
+#[test]
+fn dimensions_whose_ends_meet_do_not_stop() {
     let mut objects = vec![
         rect("P", "CUT", [0.0, 0.0], 200.0, 100.0),
         circle("H", "HOLES", [60.0, 40.0], 8.0),
@@ -325,7 +449,9 @@ fn dimensions_whose_ends_meet_go_round_nothing() {
         ("DIM", Role::Mark),
     ]);
     let said = understood(&objects, &s);
-    assert!(said.ends_with("with 1 hole."), "{said}");
+    let says =
+        "with 1 hole. 1 part lies inside lines on layer DIM, which are taken for dimensions.";
+    assert!(said.ends_with(says), "{said}");
 }
 
 /// The frame on the dimensions' layer may be left out with them, arrows and numbers too.
@@ -375,14 +501,15 @@ impl Random {
     }
 }
 
-/// What the person does who knows what is on a layer: P a plate, H a hole, F the frame, D dimensions.
+/// What the person does who knows what is on a layer: P a plate, H a hole, S a plate without holes,
+/// F the frame, D dimensions.
 fn truth(objects: &[Object], layer: &str) -> Role {
     let has = |c: char| {
         objects
             .iter()
             .any(|o| o.layer == layer && o.handle.starts_with(c))
     };
-    if has('P') || has('H') {
+    if has('P') || has('H') || has('S') {
         Role::Cut
     } else {
         Role::LeaveOut
@@ -456,12 +583,23 @@ fn nothing_stays_behind_without_a_word() {
         if !frame.is_empty() {
             objects.push(rect("F", frame, [-40.0, -40.0], 400.0, 320.0));
         }
+        // A plate without holes, closed.
+        let plain = r.of(&["", plates, dims, "COTES", "DIM"]);
+        if !plain.is_empty() {
+            objects.extend(match r.below(3) {
+                0 => four("S0", plain, [500.0, 0.0], 90.0, 60.0, 0.0),
+                1 => vec![rect("S0", plain, [500.0, 0.0], 90.0, 60.0)],
+                _ => vec![circle("S0", plain, [550.0, 0.0], 40.0)],
+            });
+        }
         let off = r.of(&["", "", "", plates, holes, frame, dims]);
         objects
             .iter_mut()
             .filter(|o| o.layer == off)
             .for_each(|o| o.selected = false);
-        if objects.iter().all(|o| !o.selected) {
+        // Lines that go round nothing selected are no plate as far as anybody can tell.
+        let is_plain = gap > 0.0 && off == holes;
+        if is_plain || objects.iter().all(|o| !o.selected) {
             continue;
         }
         let mut s = guessed(&objects);
@@ -529,7 +667,15 @@ fn nothing_stays_behind_without_a_word() {
             .collect();
         // As a mark a hole goes along, but it isn't cut.
         let are_cut = s.roles.get(holes) == Some(&Role::Cut);
-        if are_cut && plates_drawn.into_iter().all(is_whole) {
+        let mut plain_ones = objects
+            .iter()
+            .filter(|o| o.selected && o.handle.starts_with('S'));
+        let is_nested = |o: &Object| parts.iter().any(|p| p.contains(&o.handle.as_str()));
+        let plain_nested = plain_ones.all(is_nested);
+        let wanted = |o: &Object| o.selected && o.handle.starts_with(['P', 'H']);
+        let plates_nested =
+            !objects.iter().any(wanted) || are_cut && plates_drawn.into_iter().all(is_whole);
+        if plain_nested && plates_nested {
             fine += 1;
             continue;
         }
@@ -544,8 +690,9 @@ fn nothing_stays_behind_without_a_word() {
                 .any(|n| n.text.contains(&format!("layer {layer}")))
         };
         assert!(
-            framed || says(plates) || says(holes),
-            "{case}: plates on {plates}, gap {gap}, holes on {holes}, frame on {frame:?}, dimensions on {dims:?}, {off:?} not selected, {:?}: {} {:?} {:?}",
+            framed
+                || (plates_nested || says(plates) || says(holes)) && (plain_nested || says(plain)),
+            "{case}: plates on {plates}, gap {gap}, holes on {holes}, frame on {frame:?}, dimensions on {dims:?}, a plain plate on {plain:?}, {off:?} not selected, {:?}: {} {:?} {:?}",
             s.roles,
             prepared.understood,
             prepared.warnings,

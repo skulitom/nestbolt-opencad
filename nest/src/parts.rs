@@ -7,7 +7,7 @@ use nestbolt_validator::Polygon;
 
 use crate::dxf;
 use crate::loose::Inner;
-use crate::names::{says_mark, says_pocket};
+use crate::names::{says_dimension, says_mark, says_pocket};
 use crate::rims::{self, GAPS, chains, closed_path};
 use crate::shape::{Curve, JOIN, Lies, P, area, curve, far, kind, lies, middle_of, moved_by, same};
 use crate::{Geometry, Notice, Object, Role, Settings};
@@ -213,6 +213,8 @@ pub struct Drawing<'a> {
     pub curves: Vec<Option<Curve>>,
     /// The open cut lines that go round something together.
     open: OnceCell<BTreeSet<usize>>,
+    /// The layers that have an outline to cut, and not just dimensions.
+    outlined: OnceCell<BTreeSet<String>>,
 }
 
 pub fn prepare(objects: &[Object], settings: &Settings) -> Result<Parts, Vec<Notice>> {
@@ -241,6 +243,7 @@ pub fn prepare(objects: &[Object], settings: &Settings) -> Result<Parts, Vec<Not
         curves: shapes.iter().map(line).collect(),
         shapes,
         open: OnceCell::new(),
+        outlined: OnceCell::new(),
     };
     drawing.prepare()
 }
@@ -538,7 +541,10 @@ impl Drawing<'_> {
             } else {
                 format!("Two outlines share {names}. It can't be told which part it belongs to.")
             };
-            let text = format!("{text} Draw each part's outline whole and by itself.");
+            let text = match self.dimensions_away(objects[0]) {
+                Some(way) => format!("{text} A part: draw its outline whole and by itself. {way}"),
+                None => format!("{text} Draw each part's outline whole and by itself."),
+            };
             wrong.push(self.about(&objects, text));
         }
         whole.sort_unstable();
@@ -572,9 +578,30 @@ impl Drawing<'_> {
         }
     }
 
+    /// Where dimensions have to go that are on a Cut layer, if its name says that there are any.
+    fn dimensions_away(&self, i: usize) -> Option<String> {
+        let layer = &self.objects[i].layer;
+        let outlined = || {
+            let dimensions = self.dimensions();
+            let outlines =
+                (0..self.objects.len()).filter(|i| self.is_cut(*i) && !dimensions.contains(i));
+            outlines.map(|i| self.objects[i].layer.clone()).collect()
+        };
+        says_dimension(layer).then(|| {
+            if self.outlined.get_or_init(outlined).contains(layer) {
+                "Dimensions: move them to a layer of their own and leave that out.".into()
+            } else {
+                format!("Dimensions: set {layer} to Leave out.")
+            }
+        })
+    }
+
     /// What to do about cut lines that don't close. Never to make marks of what may be an outline:
     /// its holes would be nested without it.
     fn close(&self, chain: &[usize]) -> String {
+        if let Some(way) = self.dimensions_away(chain[0]) {
+            return format!("A part: close it. {way}");
+        }
         let is_open =
             |i: &usize| self.is_cut(*i) && self.curves[*i].as_ref().is_some_and(|c| !c.closed);
         let round = self.open.get_or_init(|| {

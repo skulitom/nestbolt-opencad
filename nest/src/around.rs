@@ -197,19 +197,18 @@ impl Drawing<'_> {
                 };
                 is_of_kind && !needed.contains(&i) && !twice.contains_key(&i)
             };
-            // A net of dimension lines has a box round it that says nothing.
-            let mut rims = match kind {
-                Kind::Dimensions(_) => vec![],
-                _ => all_rims_of(&stays),
-            };
+            let mut rims = all_rims_of(&stays);
             if matches!(kind, Kind::Left) {
                 rims.extend(left_rims.iter().cloned());
                 rims.sort_by(|a, b| a.objects.cmp(&b.objects));
                 rims.dedup_by(|a, b| a.objects == b.objects);
             }
             let closed = rims.len();
-            let (loose, inner) = self.loose_lines(&stays, &rims, &outers, band);
             let is_dimension = matches!(kind, Kind::Dimensions(_));
+            // Dimensions stop nothing, so they are looked at in both ways: lines that nearly meet
+            // may go round an opening too close to them, and others round it from afar.
+            let met = if is_dimension { &[][..] } else { &rims[..] };
+            let (loose, inner) = self.loose_lines(&stays, met, &outers, band);
             unmet.extend(loose.iter().filter(|_| !is_dimension).cloned());
             rims.extend(loose);
             let mut held: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -390,6 +389,7 @@ impl Drawing<'_> {
             };
             let mut objects = outlines.concat();
             objects.sort_unstable();
+            objects.dedup();
             self.about(&objects, format!("{} {what}", lie(&parts)))
         };
         let stay = |(layer, rims): (&str, Vec<&Rim>)| {
@@ -406,7 +406,7 @@ impl Drawing<'_> {
 
     /// The open lines on layers whose name says that they are dimensions, but for those that close
     /// to an outline by themselves.
-    fn dimensions(&self) -> BTreeSet<usize> {
+    pub fn dimensions(&self) -> BTreeSet<usize> {
         let mut layers: BTreeMap<&str, Vec<(usize, &Curve)>> = BTreeMap::new();
         for (i, curve) in self.curves.iter().enumerate() {
             if let Some(curve) = curve.as_ref().filter(|c| !c.closed) {
@@ -458,7 +458,12 @@ impl Drawing<'_> {
         let Nested { loops, parent } = nested;
         let outermost = (0..loops.len()).filter(|&i| parent[i].is_none());
         let inner: Vec<Inner> = outermost.map(|i| loops[i].inner()).collect();
-        let curve = |i: usize| self.curves[i].as_ref().filter(|c| !c.closed);
+        // An outline of lines on the same layer is whole.
+        let whole: BTreeSet<usize> = loops.iter().flat_map(|l| l.objects.clone()).collect();
+        let curve = |i: usize| {
+            let curve = self.curves[i].as_ref().filter(|c| !c.closed);
+            curve.filter(|_| !whole.contains(&i))
+        };
         let mut lines: BTreeMap<&str, (Vec<usize>, bool)> = BTreeMap::new();
         for chain in chains {
             for &i in chain.iter().filter(|&&i| curve(i).is_some()) {

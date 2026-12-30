@@ -273,17 +273,12 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
             |n: &&usize| around[**n].is_some_and(|a| all[a].layer != layer && within[&a].len() > 1);
         let is_in_one = own.iter().any(|&n| around[n].is_some());
         let unclear: Vec<&Rim> = own.iter().filter(in_two).map(|&n| &all[n].rim).collect();
-        // Among dimension lines, what lies in a part and is neither an arrow nor round a number.
+        // Among dimension lines, what is neither an arrow nor round a number.
         let strange: Vec<&Rim> = (own.iter())
-            .filter(|&&n| dimensioned.contains(layer) && around[n].is_some())
+            .filter(|_| dimensioned.contains(layer))
             .map(|&n| &all[n].rim)
             .filter(|rim| rim.corners(gaps[0]) != 3 && !texts.iter().any(|t| rim.is_round(*t)))
             .collect();
-        let unclear = if strange.is_empty() {
-            unclear
-        } else {
-            strange.clone()
-        };
         let own: Vec<&Rim> = own.into_iter().map(|n| &all[n].rim).collect();
         let closed: usize = own.iter().map(|r| r.objects.len()).sum();
         let has_open = lines.get(&(layer, true)).map_or(0, Vec::len) > closed;
@@ -347,10 +342,15 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
                     "Lines on layer {layer} go round {others} outline{more} but don't meet. A plate: close its corners. {dimensions} or the drawing's frame: choose Leave out."
                 ),
             })
+        } else if !strange.is_empty() {
+            let text = format!(
+                "Layer {layer} has closed shapes among its lines. Parts or holes: choose Cut. Dimensions: choose Leave out."
+            );
+            doubt(&strange, "Parts or dimensions?".into(), text)
         } else if own.is_empty()
             || says_mark(layer)
             || (says_pocket(layer) && is_in_one)
-            || (dimensioned.contains(layer) && strange.is_empty())
+            || dimensioned.contains(layer)
         {
             Ok(Role::Mark)
         } else if let Some(rim) = own.iter().find(ring) {
