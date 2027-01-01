@@ -32,16 +32,19 @@ impl Drawing {
         Self { form, rows: Vec::new(), selected: Vec::new(), run: None, said: None, relisted: false }
     }
 
-    /// Lists every layer that the last nest's refusal is about.
+    /// Adds the layers that the last nest's refusal is about to the list, if they aren't in it. What was selected when
+    /// that nest began is there already, unless the person has selected something else since.
     fn list_what_is_named(&mut self) {
         let Some(Run { phase: Phase::Refused(notices), objects, .. }) = &self.run else { return };
         let about: HashSet<&str> = notices.iter().flat_map(|n| &n.handles).map(String::as_str).collect();
-        let about = objects.iter().filter(|object| about.contains(object.handle.as_str()));
-        let layers: BTreeSet<&String> = about.map(|object| &object.layer).collect();
-        self.form.name(layers.into_iter().cloned());
-        let rows = self.form.rows(objects);
-        self.relisted = rows != self.rows;
-        self.rows = rows;
+        let was_selected: HashSet<&str> = objects.iter().filter(|o| o.selected).map(|o| o.layer.as_str()).collect();
+        let about = objects.iter().filter(|o| about.contains(o.handle.as_str()));
+        let layers = about.map(|o| &o.layer).filter(|layer| !was_selected.contains(layer.as_str()));
+        let layers: BTreeSet<&String> = layers.collect();
+        let listed = self.rows.len();
+        self.form.name(layers.iter().map(|layer| (*layer).clone()));
+        self.rows = self.form.with_named(std::mem::take(&mut self.rows), objects);
+        self.relisted = self.rows.len() > listed;
     }
 
     /// Takes the drawing's unit, if it is another now. A person's own answer for a drawing without one stays.
@@ -189,29 +192,37 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_puts_its_layers_in_the_list() {
-        let point = nest::Geometry::Line { start: [0.0; 2], end: [1.0, 0.0] };
-        let object = |handle: &str, layer: &str| nest::Object {
-            handle: handle.into(),
-            layer: layer.into(),
-            selected: layer == "CUT",
-            geometry: point.clone(),
-            extent: None,
-        };
-        let mut refused = run(1);
-        refused.objects = std::sync::Arc::new(vec![object("1", "CUT"), object("2", "FRAME"), object("3", "FAR")]);
-        // Only what lies near the selection is listed at first.
-        let far = |o: &mut nest::Object| o.geometry = nest::Geometry::Line { start: [90.0; 2], end: [99.0, 90.0] };
-        std::sync::Arc::get_mut(&mut refused.objects).unwrap()[1..].iter_mut().for_each(far);
-        let shared = Shared::default();
-        shared.lock().drawings = [(1, drawing(Some(refused)))].into();
-        let text = "3 parts lie inside line 2 on layer FRAME (not selected).".to_owned();
-        let notice = nest::Notice { text, handles: vec!["2".into()] };
-        shared.tell(1, |run| run.phase = Phase::Refused(vec![notice]));
-        let state = shared.lock();
-        let layers: Vec<&str> = state.drawings[&1].rows.iter().map(|row| row.layer.as_str()).collect();
-        assert_eq!(layers, ["CUT", "FRAME"]);
-        assert!(state.drawings[&1].relisted);
+    fn a_refusal_adds_its_layers_to_the_list() {
+        let row = |layer: &str, selected| Row { layer: layer.into(), selected };
+        let (cut, frame) = (row("CUT", true), row("FRAME", false));
+        // Since the search began, something on SECOND may have been selected instead.
+        let second = row("SECOND", true);
+        for (listed, about, rows, relisted) in [
+            ([cut.clone()], "2", vec![cut.clone(), frame.clone()], true),
+            ([cut.clone()], "1", vec![cut], false),
+            ([second.clone()], "2", vec![second.clone(), frame], true),
+            ([second.clone()], "1", vec![second], false),
+        ] {
+            // Only what lies near the selection is listed at first.
+            let object = |handle: &str, layer: &str, at: f64| nest::Object {
+                handle: handle.into(),
+                layer: layer.into(),
+                selected: layer == "CUT",
+                geometry: nest::Geometry::Line { start: [at; 2], end: [at + 1.0, at] },
+                extent: None,
+            };
+            let all = [("1", "CUT", 0.0), ("2", "FRAME", 90.0), ("3", "FAR", 99.0), ("4", "SECOND", 200.0)];
+            let objects = all.map(|(handle, layer, at)| object(handle, layer, at)).to_vec();
+            let searched = Run { objects: std::sync::Arc::new(objects), ..run(1) };
+            let shared = Shared::default();
+            let before = Drawing { rows: listed.to_vec(), ..drawing(Some(searched)) };
+            shared.lock().drawings = [(1, before)].into();
+            let notice = nest::Notice { text: "3 parts lie inside something.".into(), handles: vec![about.into()] };
+            shared.tell(1, |run| run.phase = Phase::Refused(vec![notice]));
+            let state = shared.lock();
+            let drawing = &state.drawings[&1];
+            assert_eq!((&drawing.rows, drawing.relisted), (&rows, relisted), "{about}");
+        }
     }
 
     #[test]
