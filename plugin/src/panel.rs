@@ -124,6 +124,8 @@ pub struct Form {
     reopened: BTreeMap<Row, String>,
     /// Selected objects, by their layer, of which only a look at the whole drawing tells where they lie.
     unseen: BTreeMap<String, BTreeSet<String>>,
+    /// Layers that a refusal was about. What a text tells the person to set has to be in the list.
+    named: BTreeSet<String>,
     /// The fields the person has typed in, by id. The others hold what we propose.
     pub typed: BTreeSet<&'static str>,
 }
@@ -141,16 +143,31 @@ impl Form {
             _ => [1000.0, 500.0, 2.0, 5.0].map(|mm| mm / unit.mm),
         };
         let (turning, copies, seconds) = (Turning::Any, 1.0, SECONDS[1]);
-        let (answers, proposals, reopened, unseen, typed) = Default::default();
-        Self { unit, width, height, gap, margin, turning, copies, seconds, answers, proposals, reopened, unseen, typed }
+        let (answers, proposals, reopened, unseen, named, typed) = Default::default();
+        Self {
+            unit,
+            width,
+            height,
+            gap,
+            margin,
+            turning,
+            copies,
+            seconds,
+            answers,
+            proposals,
+            reopened,
+            unseen,
+            named,
+            typed,
+        }
     }
 
     /// The form for another drawing in the same unit: the sheet stays, the order doesn't.
     pub fn for_another(&self) -> Self {
-        let (answers, proposals, reopened, unseen) = Default::default();
+        let (answers, proposals, reopened, unseen, named) = Default::default();
         let mut typed = self.typed.clone();
         typed.remove("copies");
-        Self { copies: 1.0, answers, proposals, reopened, unseen, typed, ..self.clone() }
+        Self { copies: 1.0, answers, proposals, reopened, unseen, named, typed, ..self.clone() }
     }
 
     /// Takes another unit. What the person typed is never converted; what we proposed is proposed anew.
@@ -259,6 +276,27 @@ impl Form {
         self.reopened.extend(open);
     }
 
+    /// The layers that the panel lists: those of `rows`, and the others that have something to do with the selection,
+    /// however far from it their objects are. To be asked for after `look`.
+    pub fn rows(&self, objects: &[Object]) -> Vec<Row> {
+        let mut rows = rows(objects);
+        let listed: BTreeSet<&str> = rows.iter().map(|row| row.layer.as_str()).collect();
+        let round = self.proposals.iter().filter(|(row, proposal)| !row.selected && !proposal.outlines.is_empty());
+        let wanted: BTreeSet<&str> = round.map(|(row, _)| &row.layer).chain(&self.named).map(String::as_str).collect();
+        let there = objects.iter().map(|object| object.layer.as_str());
+        let more =
+            there.filter(|layer| wanted.contains(layer) && !listed.contains(layer) && !read::is_own_layer(layer));
+        let more: BTreeSet<&str> = more.collect();
+        rows.extend(more.into_iter().map(|layer| Row { layer: layer.to_owned(), selected: false }).collect::<Vec<_>>());
+        rows.sort_by(|a, b| (b.selected, &a.layer).cmp(&(a.selected, &b.layer)));
+        rows
+    }
+
+    /// Keeps these layers in the list from now on.
+    pub fn name(&mut self, layers: impl IntoIterator<Item = String>) {
+        self.named.extend(layers);
+    }
+
     /// Why an answer no longer holds, in one line.
     fn what_is_new(&self, last: &Answer, objects: &[Object]) -> String {
         let layer = &last.row.layer;
@@ -342,8 +380,7 @@ impl Form {
 
     /// What Nest asks for while layers have no role.
     pub fn open(&self, rows: &[Row]) -> Option<String> {
-        let open: Vec<&str> =
-            rows.iter().filter(|row| self.role(row).is_none()).map(|row| row.layer.as_str()).collect();
+        let open: Vec<&str> = rows.iter().filter(|row| self.role(row).is_none()).map(|row| label(&row.layer)).collect();
         let (last, others) = open.split_last()?;
         Some(match others {
             [] => format!("Choose what layer {last} is"),
@@ -453,7 +490,7 @@ impl Form {
                 options.insert(0, CHOOSE.to_owned());
                 0
             });
-            controls.push(choice(&layer_id(&row.layer), &row.layer, options, chosen));
+            controls.push(choice(&layer_id(&row.layer), label(&row.layer), options, chosen));
             if let Some(reason) = self.reason(row).filter(|_| role.is_none()) {
                 controls.push(DialogControl::InfoText { text: reason.clone(), align_h: None });
             }
@@ -494,6 +531,11 @@ const LAYER: &str = "layer ";
 
 fn layer_id(layer: &str) -> String {
     format!("{LAYER}{layer}")
+}
+
+/// How the panel calls a layer. Some exporters write one without a name.
+fn label(layer: &str) -> &str {
+    if layer.is_empty() { "(no name)" } else { layer }
 }
 
 #[cfg(test)]
@@ -548,6 +590,48 @@ mod tests {
         ];
         let others = ["HOLES", "LOST", "NEST_HOLES"].map(|layer| row(layer, false));
         assert_eq!(rows(&objects), [&[row("CUT", true)][..], &others].concat());
+    }
+
+    /// A frame of four lines: none of them comes near the plate in it.
+    fn frame(layer: &str) -> Vec<Object> {
+        let c = [[-90.0, -90.0], [90.0, -90.0], [90.0, 90.0], [-90.0, 90.0]];
+        let side = |n: usize| {
+            let geometry = Geometry::Line { start: c[n], end: c[(n + 1) % 4] };
+            Object { handle: format!("F{n}"), ..object(layer, false, geometry) }
+        };
+        (0..4).map(side).collect()
+    }
+
+    #[test]
+    fn the_list_has_what_goes_round_the_selection() {
+        let mut form = Form::new(Unit::of(Some(4.0), None));
+        let objects = [
+            &[
+                plate("1", "CUT", 0.0, 10.0),
+                object("FAR", false, Geometry::Circle { center: [500.0, 0.0], radius: 1.0 }),
+            ][..],
+            &frame("BORDER"),
+        ]
+        .concat();
+        let cut = row("CUT", true);
+        assert_eq!(rows(&objects), std::slice::from_ref(&cut));
+        form.look(&objects);
+        assert_eq!(form.rows(&objects), [cut.clone(), row("BORDER", false)]);
+        // And what a refusal has named, as long as it is in the drawing.
+        form.name(["FAR".to_owned(), "GONE".to_owned(), "NEST_CUT".to_owned()]);
+        assert_eq!(form.rows(&objects), [cut.clone(), row("BORDER", false), row("FAR", false)]);
+        form.choose(&row("FAR", false), Role::LeaveOut);
+        assert_eq!(form.settings(&form.rows(&objects)).unwrap().roles["FAR"], Role::LeaveOut);
+        assert_eq!(form.for_another().rows(&objects), [cut]);
+    }
+
+    #[test]
+    fn a_layer_without_a_name_can_be_seen() {
+        let form = Form::new(Unit::of(Some(4.0), None));
+        let rows = [row("", true), row("CUT", true)];
+        assert_eq!(form.open(&rows).unwrap(), "Choose what layers (no name) and CUT are");
+        let shown = |control: &DialogControl| matches!(control, DialogControl::Choice { id, label, .. } if id == "layer " && label == "(no name)");
+        assert!(form.panel(&rows).controls.iter().any(shown));
     }
 
     #[test]

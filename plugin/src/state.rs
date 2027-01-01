@@ -1,5 +1,5 @@
 //! What the plugin keeps of each open drawing, and which of them the panel shows.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
 use ocs_plugin_api::dialog::DialogValue;
@@ -7,7 +7,7 @@ use ocs_plugin_api::host::PluginRequestSender;
 use ocs_plugin_api::ipc::protocol::PluginRequest;
 
 use crate::panel::{self, Form, Row, Unit};
-use crate::run::Run;
+use crate::run::{Phase, Run};
 
 pub struct Drawing {
     pub form: Form,
@@ -18,6 +18,8 @@ pub struct Drawing {
     pub run: Option<Run>,
     /// An answer to a button, shown until something changes.
     pub said: Option<String>,
+    /// Whether the list has layers that the panel doesn't show yet.
+    pub relisted: bool,
 }
 
 /// Instead of the last nest's text, which is about other settings than those above it.
@@ -27,7 +29,19 @@ impl Drawing {
     /// `like` is the form of a drawing before it: the same machine has the same sheets.
     pub fn new(unit: Unit, like: Option<&Form>) -> Self {
         let form = like.filter(|form| form.unit == unit).map_or_else(|| Form::new(unit), Form::for_another);
-        Self { form, rows: Vec::new(), selected: Vec::new(), run: None, said: None }
+        Self { form, rows: Vec::new(), selected: Vec::new(), run: None, said: None, relisted: false }
+    }
+
+    /// Lists every layer that the last nest's refusal is about.
+    fn list_what_is_named(&mut self) {
+        let Some(Run { phase: Phase::Refused(notices), objects, .. }) = &self.run else { return };
+        let about: HashSet<&str> = notices.iter().flat_map(|n| &n.handles).map(String::as_str).collect();
+        let about = objects.iter().filter(|object| about.contains(object.handle.as_str()));
+        let layers: BTreeSet<&String> = about.map(|object| &object.layer).collect();
+        self.form.name(layers.into_iter().cloned());
+        let rows = self.form.rows(objects);
+        self.relisted = rows != self.rows;
+        self.rows = rows;
     }
 
     /// Takes the drawing's unit, if it is another now. A person's own answer for a drawing without one stays.
@@ -111,7 +125,8 @@ impl State {
     /// Puts all of drawing `tab` in the panel. Everything is posted: a request that waits for its answer could wait
     /// until the drawing is in front again, with the state locked.
     pub fn show(&mut self, sender: &dyn PluginRequestSender, tab: u64) {
-        let Some(drawing) = self.drawings.get(&tab) else { return };
+        let Some(drawing) = self.drawings.get_mut(&tab) else { return };
+        drawing.relisted = false;
         self.shown = Some(tab);
         let _ = sender.post(PluginRequest::RegisterPanel(drawing.form.panel(&drawing.rows)));
         self.show_text(sender, tab);
@@ -139,10 +154,11 @@ impl Shared {
     /// Changes run `number`, unless it is over or another has taken its place: a late answer changes nothing.
     pub fn tell(&self, number: u64, change: impl FnOnce(&mut Run)) {
         let mut state = self.lock();
-        let run = state.run(number).and_then(|(_, drawing)| drawing.run.as_mut());
-        if let Some(run) = run.filter(|run| !run.over()) {
+        let Some((_, drawing)) = state.run(number) else { return };
+        if let Some(run) = drawing.run.as_mut().filter(|run| !run.over()) {
             change(run);
             if run.over() {
+                drawing.list_what_is_named();
                 self.ended.notify_all();
             }
         }
@@ -152,7 +168,6 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::run::Phase;
     use crate::run::tests::{layout, run};
 
     fn drawing(run: Option<Run>) -> Drawing {
@@ -171,6 +186,32 @@ mod tests {
         shared.lock().run(2).unwrap().1.run.as_mut().unwrap().phase = Phase::Stopped;
         shared.tell(2, |run| run.best = Some(layout(1, 1)));
         assert!(!best(1), "of a stopped run");
+    }
+
+    #[test]
+    fn a_refusal_puts_its_layers_in_the_list() {
+        let point = nest::Geometry::Line { start: [0.0; 2], end: [1.0, 0.0] };
+        let object = |handle: &str, layer: &str| nest::Object {
+            handle: handle.into(),
+            layer: layer.into(),
+            selected: layer == "CUT",
+            geometry: point.clone(),
+            extent: None,
+        };
+        let mut refused = run(1);
+        refused.objects = std::sync::Arc::new(vec![object("1", "CUT"), object("2", "FRAME"), object("3", "FAR")]);
+        // Only what lies near the selection is listed at first.
+        let far = |o: &mut nest::Object| o.geometry = nest::Geometry::Line { start: [90.0; 2], end: [99.0, 90.0] };
+        std::sync::Arc::get_mut(&mut refused.objects).unwrap()[1..].iter_mut().for_each(far);
+        let shared = Shared::default();
+        shared.lock().drawings = [(1, drawing(Some(refused)))].into();
+        let text = "3 parts lie inside line 2 on layer FRAME (not selected).".to_owned();
+        let notice = nest::Notice { text, handles: vec!["2".into()] };
+        shared.tell(1, |run| run.phase = Phase::Refused(vec![notice]));
+        let state = shared.lock();
+        let layers: Vec<&str> = state.drawings[&1].rows.iter().map(|row| row.layer.as_str()).collect();
+        assert_eq!(layers, ["CUT", "FRAME"]);
+        assert!(state.drawings[&1].relisted);
     }
 
     #[test]

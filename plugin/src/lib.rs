@@ -93,8 +93,8 @@ fn survey(host: &mut dyn HostApi, state: &mut State, tab: u64) -> Result<(Vec<Dr
     let last = state.last.as_ref();
     let drawing = state.drawings.entry(tab).or_insert_with(|| Drawing::new(unit, last));
     drawing.take_unit(unit);
-    drawing.rows = panel::rows(&objects);
     drawing.form.look(&objects);
+    drawing.rows = drawing.form.rows(&objects);
     drawing.selected = selected;
     Ok((originals, objects))
 }
@@ -253,7 +253,7 @@ impl Nestbolt {
             // What the person has said of a layer was not about an outline that is new on it.
             let asked = form.cloned().and_then(|mut form| {
                 form.look(&objects);
-                form.first_help(&panel::rows(&objects))
+                form.first_help(&form.rows(&objects))
             });
             if let Some(asked) = asked {
                 return Err(not_placed(&asked).into());
@@ -310,7 +310,7 @@ impl Nestbolt {
         if let Some((objects, selected)) = read {
             let mut drawing = Drawing::new(unit, state.last.as_ref());
             drawing.form.look(&objects);
-            (drawing.rows, drawing.selected) = (panel::rows(&objects), selected);
+            (drawing.rows, drawing.selected) = (drawing.form.rows(&objects), selected);
             state.drawings.insert(tab, drawing);
         } else if let Some(drawing) = state.drawings.get_mut(&tab) {
             drawing.take_unit(unit);
