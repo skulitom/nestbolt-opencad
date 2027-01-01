@@ -645,6 +645,34 @@ def neighbours():
     make('holes_without_their_plate', d, (600, 400), 'two circles are selected and the four lines round them are not: two discs, or the holes of a plate that was forgotten? It must be said before anything is placed', layers={'HOLES': 'cut'},
          select=picked, must_say=['2 parts lie inside lines on layer PLATE that are not selected'], guess={'outcome': 'nest'})
 
+    def corners(d, w, h, gap):
+        """A plate of four lines on PLATE whose corners are open."""
+        return [d.line(p, q, 'PLATE') for p, q in (((gap, 0), (w - gap, 0)), ((w, gap), (w, h - gap)), ((w - gap, h), (gap, h)), ((0, h - gap), (0, gap)))]
+
+    def plate(gap):
+        d = Drawing(PLATE=7, HOLES=1, OTHER=3)
+        picked = H(*corners(d, 600, 300, gap))
+        for i, c in enumerate(((60, 60), (540, 60), (300, 250))):
+            picked += d.part(f'disc {i + 1}', [d.circle(*c, 10, 'HOLES')])
+        return d, picked
+
+    d, picked = plate(12)
+    d.circle(0, 0, 45, 'OTHER')
+    make('detail_over_a_corner', d, (400, 300), 'a plate of four lines whose corners are open by 12, and its holes. The circle of a detail, not selected, lies over one corner. Asked about; and left out by mistake, it is told before anything is placed',
+         layers={'PLATE': 'leave', 'HOLES': 'cut'}, select=picked, must_say=['3 parts lie inside lines on layer PLATE that are left out'],
+         guess={'outcome': 'either', 'must_name': [], 'must_name_one_of': [['layer:PLATE']], 'must_say': ['lie inside lines on layer PLATE']})
+
+    d, picked = plate(.6)
+    d.line((0, -1), (0, -17), 'OTHER'), d.line((600, -1), (600, -17), 'OTHER'), d.line((0, -15), (600, -15), 'OTHER')
+    make('dimension_at_a_corner', d, (400, 300), 'the same with corners open by 0.6, and a dimension that is not selected begins at two of them: as marks the sides would leave three discs', 'refuse', layers={'PLATE': 'mark', 'HOLES': 'cut'}, select=picked,
+         must_name_one_of=[['layer:PLATE']], guess=ask('PLATE'))
+
+    d = Drawing(PLATE=7, CUT=1)
+    corners(d, 600, 300, 12)
+    picked = [h for i, x in enumerate((100, 350)) for h in d.part(f'figure {i + 1}', [d.rect(x, 60, 100, 180), d.rect(x + 25, 80, 50, 50), d.rect(x + 25, 170, 50, 50)], holes=2)]
+    make('figures_without_their_plate', d, (600, 400), 'the house number 88 is selected and the plate that it is cut from is not: each 8 has two holes of its own, and may still be one', layers={'CUT': 'cut'}, select=picked,
+         must_say=['2 parts lie inside lines on layer PLATE that are not selected'], guess={'outcome': 'nest'})
+
     for name, border in (('sheet_with_strips', 'BORDER'), ('sheet_with_border_apart', 'FRAME')):
         d = Drawing(CUT=1, BORDER=8, **({} if border == 'BORDER' else {border: 8}))
         for i in range(6):
