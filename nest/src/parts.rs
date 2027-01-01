@@ -178,6 +178,16 @@ impl Found {
         let holes = self.holes.iter().flat_map(|h| &h.objects);
         self.outer.objects.iter().chain(holes).copied()
     }
+
+    /// Nearly every part has holes of its own, and then it is none. But a countersink has one, and
+    /// so has an opening with a piece drawn in it: a large one.
+    pub fn may_be_a_hole(&self) -> bool {
+        match &self.holes[..] {
+            [] => true,
+            [hole] => hole.area > 0.05 * self.outer.area,
+            _ => false,
+        }
+    }
 }
 
 pub fn apart(a: [f64; 4], b: [f64; 4], band: f64) -> bool {
@@ -928,7 +938,10 @@ impl Drawing<'_> {
                 outside.entry(kind(&o.geometry)).or_default().push(i);
             }
         }
-        let needed: BTreeSet<usize> = going(parts).chain(inside.iter().copied()).collect();
+        // A hole that nobody has selected is not for leaving out with anything else.
+        let is_closed = |i: &usize| self.curves[*i].as_ref().is_none_or(|c| c.closed);
+        let needed = going(parts).chain(inside.iter().copied().filter(is_closed));
+        let needed: BTreeSet<usize> = needed.collect();
         let mut wrong: Vec<Notice> = wrong
             .iter()
             .map(|((p, r), i)| self.inside(*p, *r, i, &needed))

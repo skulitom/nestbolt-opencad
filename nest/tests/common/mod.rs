@@ -1,5 +1,7 @@
 //! Small drawings, and a reader of a layout that shares nothing with the crate but `transform`.
 #![allow(dead_code)]
+pub mod follow;
+
 use nest::*;
 
 pub type P = [f64; 2];

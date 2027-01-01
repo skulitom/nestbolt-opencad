@@ -798,7 +798,7 @@ fn a_true_answer_never_costs_a_part() {
 #[test]
 fn open_plates_never_lose_their_holes() {
     let r = &mut Random(47);
-    let mut asked = 0;
+    let (mut asked, mut told) = (0, 0);
     for n in 0..500 {
         let between = |r: &mut Random, a: f64, b: f64| a + (b - a) * r.below(1000) as f64 / 999.0;
         let (w, h) = (between(r, 60.0, 500.0), between(r, 60.0, 300.0));
@@ -845,8 +845,16 @@ fn open_plates_never_lose_their_holes() {
             .for_each(|o| o.selected = selected);
         for role in [Role::Cut, Role::Mark] {
             let s = settings(&[("OUTER", role), ("HOLES", Role::Cut)]);
-            let notices = parts_of(&objects, &s).expect_err("loose holes");
-            asked += usize::from(notices[0].text.contains("A plate: close its corners"));
+            match prepare(&objects, &s) {
+                Err(notices) => {
+                    asked += usize::from(notices[0].text.contains("A plate: close its corners"));
+                }
+                Ok(p) => {
+                    let says = "inside lines on layer OUTER that are not selected.";
+                    assert!(!selected && p.understood.contains(says), "{}", p.understood);
+                    told += 1;
+                }
+            }
         }
         let s = settings(&[("OUTER", Role::LeaveOut), ("HOLES", Role::Cut)]);
         if let Ok(p) = prepare(&objects, &s) {
@@ -862,7 +870,7 @@ fn open_plates_never_lose_their_holes() {
             );
         }
     }
-    assert!(asked > 600, "{asked}");
+    assert!(asked > 350 && told > 300, "{asked} {told}");
 }
 
 /// Whole plates in rows and columns with their dimensions on two sides, centre lines through their

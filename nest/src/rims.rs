@@ -15,6 +15,8 @@ pub struct Rim {
     /// Lines whose ends are too far apart to be meant to meet, as far as anybody can tell: a field
     /// between dimensions looks like that too.
     pub is_rough: bool,
+    /// More than two ends meet somewhere in it, and its ring is only the box round it.
+    pub is_net: bool,
 }
 
 impl Rim {
@@ -25,6 +27,7 @@ impl Rim {
             bounds: nestbolt_core::curves::bounds(&ring),
             ring,
             is_rough: false,
+            is_net: false,
         }
     }
 
@@ -50,6 +53,11 @@ impl Rim {
             let l = lies(&closed_path(ring), &self.ring, band);
             l.inside && !l.outside
         }
+    }
+
+    /// Many ends that all but meet: dimensions, as far as anybody can tell.
+    pub fn is_tangle(&self) -> bool {
+        self.is_net && self.is_rough
     }
 
     /// How many corners it has: three for an arrow.
@@ -236,7 +244,8 @@ pub fn rims(curves: &[(usize, &Curve)], gaps: &[f64], open: f64) -> Vec<Rim> {
         let mut taken = vec![false; left.len()];
         for chain in &lines.chains {
             let mut points = chain.iter().flat_map(|&i| lines.ends[i]);
-            let ring = if points.any(|p| lines.meeting(p) > 2) {
+            let is_net = points.any(|p| lines.meeting(p) > 2);
+            let ring = if is_net {
                 lines.net(chain, &shapes)
             } else {
                 let path = lines.walk(chain, &shapes);
@@ -249,10 +258,10 @@ pub fn rims(curves: &[(usize, &Curve)], gaps: &[f64], open: f64) -> Vec<Rim> {
                 continue;
             };
             let objects = chain.iter().map(|&i| left[i].0).collect();
-            found.push(if gap > gaps[1] {
-                Rim::rough(objects, ring)
-            } else {
-                Rim::new(objects, ring)
+            found.push(Rim {
+                is_rough: gap > gaps[1],
+                is_net,
+                ..Rim::new(objects, ring)
             });
             chain.iter().for_each(|&i| taken[i] = true);
         }

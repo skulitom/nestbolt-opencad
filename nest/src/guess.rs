@@ -141,7 +141,9 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
     let mut all: Vec<Outline> = vec![];
     let mut open: [Vec<(usize, &Curve)>; 2] = Default::default();
     let mut close = |layer, selected, lines: &[(usize, &Curve)]| {
-        let found = rims(lines, &gaps, 0.1);
+        let mut found = rims(lines, &gaps, 0.1);
+        // Lines without order, like dimensions side by side: only what they go round counts.
+        found.retain(|r| !r.is_tangle());
         let used: BTreeSet<usize> = found.iter().flat_map(|r| r.objects.clone()).collect();
         all.extend(found.into_iter().map(|rim| Outline {
             layer,
@@ -221,6 +223,14 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
         .map(|n| &all[n])
         .collect();
     let inner: Vec<Inner> = outermost.iter().map(|o| o.rim.inner()).collect();
+    // Outlines beside the selection: what runs through them has nothing to do with it.
+    let is_beside = |n: &usize| {
+        let Outline { rim, read, .. } = &all[*n];
+        let is_outline = *read && !(rim.is_rough || rim.is_net);
+        is_outline && !sound(*n) && !held[*n].iter().any(|&n| sound(n))
+    };
+    let beside = (0..all.len()).filter(is_beside);
+    let beside: Vec<Inner> = beside.map(|n| all[n].rim.inner()).collect();
     let mut loose: BTreeMap<(&str, bool), Loose> = BTreeMap::new();
     for (selected, lines) in [(false, &open[0]), (true, &open[1])] {
         for (i, c) in lines {
@@ -231,7 +241,7 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
         }
     }
     for ((layer, _), loose) in &mut loose {
-        let round = gone_round(&loose.curves, &inner, gaps[0]);
+        let round = gone_round(&loose.curves, &inner, &beside, gaps[0]);
         let round: Vec<&Outline> = round.into_iter().map(|n| outermost[n]).collect();
         let foreign = round.iter().filter(|o| o.layer != Some(*layer));
         loose.others = foreign.count();

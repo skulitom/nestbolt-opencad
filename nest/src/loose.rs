@@ -54,9 +54,10 @@ struct Chain {
     size: f64,
 }
 
-/// Those that the lines go round. None of them lies in another one.
-pub fn gone_round(lines: &[&Curve], inner: &[Inner], band: f64) -> Vec<usize> {
-    let outlines = Sorted::new(inner);
+/// Those that the lines go round. None of them lies in another one. `others` are the outlines
+/// beside them.
+pub fn gone_round(lines: &[&Curve], inner: &[Inner], others: &[Inner], band: f64) -> Vec<usize> {
+    let outlines = Sorted::new(inner.iter().chain(others));
     // What runs through an outline, like a centre line or a bend line, goes round nothing.
     let lines: Vec<&Curve> = (lines.iter().copied())
         .filter(|l| !outlines.are_crossed_by(l, band))
@@ -113,7 +114,10 @@ fn class(size: f64) -> i32 {
 struct Sorted<'a>(BTreeMap<i32, Vec<Inner<'a>>>);
 
 impl<'a> Sorted<'a> {
-    fn new(outlines: &[Inner<'a>]) -> Self {
+    fn new<'b>(outlines: impl Iterator<Item = &'b Inner<'a>>) -> Self
+    where
+        'a: 'b,
+    {
         let mut sorted: BTreeMap<i32, Vec<Inner>> = BTreeMap::new();
         for outline in outlines {
             let class = class(size(outline.bounds));
