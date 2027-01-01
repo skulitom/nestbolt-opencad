@@ -90,6 +90,11 @@ fn without_false_friends(layer: &str) -> String {
     NOT_MARKS.iter().fold(plain(layer), without)
 }
 
+/// How a text calls a layer. Some exporters write one without a name.
+pub fn shown(layer: &str) -> &str {
+    if layer.is_empty() { "(no name)" } else { layer }
+}
+
 pub fn says_mark(layer: &str) -> bool {
     has(&without_false_friends(layer), &MARKS)
 }

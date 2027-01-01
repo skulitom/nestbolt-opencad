@@ -296,5 +296,8 @@ fn a_layer_without_a_name_is_a_layer() {
         layer: if o.layer.is_empty() { "HOLES" } else { "" }.into(),
         ..o
     });
-    assert!(proposals(&turned)[""].role.is_err());
+    assert!(proposals(&turned)[""].role.is_err()); // And a text has a word for it.
+    let notices = parts_of(&turned, &settings(&[("HOLES", Role::Cut)])).unwrap_err();
+    let says = "The outline on layer (no name) goes round 2 others.";
+    assert!(notices[0].text.starts_with(says), "{}", notices[0].text);
 }

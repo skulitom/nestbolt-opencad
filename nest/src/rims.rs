@@ -7,6 +7,9 @@ use crate::shape::{Curve, JOIN, P, area, far, lies};
 /// Ends this far apart, in mm, may still be meant to meet.
 pub const GAPS: [f64; 4] = [JOIN, 0.1, 1.0, 5.0];
 
+/// The sides of a plate whose corners were not drawn end this far apart. Dimensions fork there.
+pub const CORNERS: [f64; 4] = [5.0, 10.0, 20.0, 40.0];
+
 #[derive(Clone)]
 pub struct Rim {
     pub objects: Vec<usize>,

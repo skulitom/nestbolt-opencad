@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::rims::chains;
-use crate::shape::{Curve, P, far, lies};
+use crate::shape::{Curve, P, far, lies, outside_of};
 
 /// The full turn, in steps of about half a degree, and in words of 64 of them.
 const TURN: usize = 64 * WORDS;
@@ -56,11 +56,19 @@ struct Chain {
 
 /// Those that the lines go round. None of them lies in another one. `others` are the outlines
 /// beside them.
+///
+/// What lies in an outline, like a bend line, goes round nothing. The side of a plate that passes
+/// through the circle of a detail or through another plate goes on beyond it.
 pub fn gone_round(lines: &[&Curve], inner: &[Inner], others: &[Inner], band: f64) -> Vec<usize> {
     let outlines = Sorted::new(inner.iter().chain(others));
-    // What runs through an outline, like a centre line or a bend line, goes round nothing.
-    let lines: Vec<&Curve> = (lines.iter().copied())
-        .filter(|l| !outlines.are_crossed_by(l, band))
+    let cut: Vec<(&Curve, Option<Vec<Curve>>)> = (lines.iter())
+        .map(|l| (*l, outlines.cut(l, band)))
+        .collect();
+    let lines: Vec<&Curve> = (cut.iter())
+        .flat_map(|(line, pieces)| match pieces {
+            None => vec![*line],
+            Some(pieces) => pieces.iter().collect(),
+        })
         .collect();
     let mut known = HashSet::new();
     let chains: Vec<Chain> = (chains(&lines, band).chains.iter())
@@ -129,18 +137,28 @@ impl<'a> Sorted<'a> {
         Self(sorted)
     }
 
-    fn are_crossed_by(&self, line: &Curve, band: f64) -> bool {
+    /// The pieces of a line that lie in none of them. `None`: all of it does, in one piece.
+    fn cut(&self, line: &Curve, band: f64) -> Option<Vec<Curve>> {
         let [x0, y0, x1, y1] = line.bounds;
-        self.0.iter().any(|(class, outlines)| {
+        let near = self.0.iter().flat_map(|(class, outlines)| {
             let widest = 2_f64.powi(class + 1);
             let first = outlines.partition_point(|o| o.bounds[0] < x0 - widest);
-            let near = outlines[first..].iter().take_while(|o| o.bounds[0] <= x1);
-            let mut near = near.filter(|o| {
+            let near = outlines[first..]
+                .iter()
+                .take_while(move |o| o.bounds[0] <= x1);
+            near.filter(move |o| {
                 let [_, b, c, d] = o.bounds;
                 c >= x0 && b <= y1 && d >= y0
-            });
-            near.any(|o| lies(&line.points, o.ring, band).inside)
-        })
+            })
+        });
+        let mut left: Option<Vec<Vec<P>>> = None;
+        for o in near.filter(|o| lies(&line.points, o.ring, band).inside) {
+            let before = left.unwrap_or_else(|| vec![line.points.clone()]);
+            let pieces = before.iter().flat_map(|p| outside_of(p, o.ring, band));
+            left = Some(pieces.collect());
+        }
+        let curves = |left: Vec<Vec<P>>| left.into_iter().filter_map(Curve::new);
+        left.map(|left| curves(left).filter(|c| !c.is_dot()).collect())
     }
 }
 

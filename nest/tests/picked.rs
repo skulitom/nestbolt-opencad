@@ -161,8 +161,17 @@ fn what_is_picked_is_nested() {
             End::Right {
                 answers,
                 marks: true,
-                ..
-            } => at_once += usize::from(answers == 0),
+                told,
+            } => {
+                // Every hole is on a layer that is cut, so none is left out.
+                let text = told.unwrap_or_default();
+                assert!(
+                    !text.contains("inside your parts"),
+                    "{n}: {}: {text}",
+                    sheet.what
+                );
+                at_once += usize::from(answers == 0);
+            }
             end => panic!("{n}: {}: {end:?}", sheet.what),
         }
     }
@@ -277,12 +286,12 @@ fn lines_that_are_not_selected_are_told_where_there_may_be_holes() {
         rect("I", "CUT", [40.0, 40.0], 90.0, 60.0),
     ];
     ends(round(opening), &says("1 part lies", "it is a hole"));
-    // A plate with its own holes is no hole.
+    // Nobody can tell a plate with small holes from an opening with small pieces drawn in it.
     let plate = vec![
         rect("O", "CUT", [20.0, 20.0], 200.0, 150.0),
         circle("I", "CUT", [60.0, 60.0], 8.0),
     ];
-    ends(round(plate), "with 1 hole.");
+    ends(round(plate), &says("1 part lies", "it is a hole"));
 }
 
 /// Four lines round two holes whose ends all but meet, with a third line at each corner: that may

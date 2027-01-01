@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::loose::{Inner, gone_round};
-use crate::names::{says_cut, says_dimension, says_mark, says_pocket};
+use crate::names::{says_cut, says_dimension, says_mark, says_pocket, shown};
 use crate::parts::is_result;
 use crate::rims::{Rim, rims, ringed};
 use crate::shape::{Curve, P, curve, far, middle_of, moved_by};
@@ -257,6 +257,7 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
     let texts: Vec<P> = objects.iter().filter_map(text).collect();
     let is_line = |i: &usize| matches!(objects[*i].geometry, Geometry::Line { .. });
     let guess = |layer: &str| {
+        let name = shown(layer);
         let own: Vec<usize> = (0..all.len())
             .filter(|&n| all[n].layer == Some(layer) && all[n].selected && all[n].read)
             .collect();
@@ -332,7 +333,7 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
                 format!("They go round {others} other{more}.")
             };
             let text = format!(
-                "{outline} on layer {layer} {go} round {others} other{more}. {frame}: choose Leave out. A plate with holes: choose Cut. Countersinks, grooves or bend lines: choose Mark."
+                "{outline} on layer {name} {go} round {others} other{more}. {frame}: choose Leave out. A plate with holes: choose Cut. Countersinks, grooves or bend lines: choose Mark."
             );
             doubt(&round, reason, text)
         } else if let Some(loose) = loose.get(&(layer, true)).filter(|l| l.others > 0) {
@@ -350,12 +351,12 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
                 size: far([x0, y0], [x1, y1]),
                 reason: format!("Goes round {others} other{more} but isn't closed."),
                 text: format!(
-                    "Lines on layer {layer} go round {others} outline{more} but don't meet. A plate: close its corners. {dimensions} or the drawing's frame: choose Leave out."
+                    "Lines on layer {name} go round {others} outline{more} but don't meet. A plate: close its corners. {dimensions} or the drawing's frame: choose Leave out."
                 ),
             })
         } else if !strange.is_empty() {
             let text = format!(
-                "Layer {layer} has closed shapes among its lines. Parts or holes: choose Cut. Dimensions: choose Leave out."
+                "Layer {name} has closed shapes among its lines. Parts or holes: choose Cut. Dimensions: choose Leave out."
             );
             doubt(&strange, "Parts or dimensions?".into(), text)
         } else if own.is_empty()
@@ -366,12 +367,12 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
             Ok(Role::Mark)
         } else if let Some(rim) = own.iter().find(ring) {
             let text = format!(
-                "Lines on layer {layer} close to a ring inside an outline. Bend lines: choose Mark. An opening: choose Cut."
+                "Lines on layer {name} close to a ring inside an outline. Bend lines: choose Mark. An opening: choose Cut."
             );
             doubt(&[*rim], "Its lines close to a ring.".into(), text)
         } else if !unclear.is_empty() && !says_cut(layer) {
             let text = format!(
-                "Shapes on layer {layer} lie inside others. Parts or holes: choose Cut. Pockets or engravings: choose Mark."
+                "Shapes on layer {name} lie inside others. Parts or holes: choose Cut. Pockets or engravings: choose Mark."
             );
             doubt(&unclear, "Holes or pockets?".into(), text)
         } else {

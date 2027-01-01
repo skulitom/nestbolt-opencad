@@ -258,10 +258,10 @@ fn only_outlines_in_a_part_are_called_outlines() {
         let prepared = prepare(objects, &s).unwrap_or_else(|n| panic!("{n:?}"));
         prepared.understood
     };
+    let text = said(&objects);
     assert!(
-        said(&objects).ends_with("with 2 holes."),
-        "{}",
-        said(&objects)
+        text.contains("with 2 holes.") && !text.contains("outline"),
+        "{text}"
     );
     // An opening of four lines, one corner of it where the first extension line begins.
     let c = [[40.0, 29.4], [90.0, 29.4], [90.0, 60.0], [40.0, 60.0]];

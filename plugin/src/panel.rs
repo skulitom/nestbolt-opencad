@@ -1,7 +1,7 @@
 //! The panel: what the person fills in, and its way to nest's settings and back.
 use std::collections::{BTreeMap, BTreeSet};
 
-use nest::{Geometry, Object, Proposal, Question, Role, Settings, Turning};
+use nest::{Geometry, Object, Proposal, Question, Role, Settings, Turning, shown};
 use ocs_plugin_api::dialog::{ButtonStyle, DialogControl, DialogValue, PanelDef, PanelSnapshot, TextStyle};
 use ocs_plugin_api::ribbon::IconKind;
 
@@ -279,17 +279,14 @@ impl Form {
     /// The layers that the panel lists: those of `rows`, and the others that have something to do with the selection,
     /// however far from it their objects are. To be asked for after `look`.
     pub fn rows(&self, objects: &[Object]) -> Vec<Row> {
-        let mut rows = rows(objects);
-        let listed: BTreeSet<&str> = rows.iter().map(|row| row.layer.as_str()).collect();
         let round = self.proposals.iter().filter(|(row, proposal)| !row.selected && !proposal.outlines.is_empty());
-        let wanted: BTreeSet<&str> = round.map(|(row, _)| &row.layer).chain(&self.named).map(String::as_str).collect();
-        let there = objects.iter().map(|object| object.layer.as_str());
-        let more =
-            there.filter(|layer| wanted.contains(layer) && !listed.contains(layer) && !read::is_own_layer(layer));
-        let more: BTreeSet<&str> = more.collect();
-        rows.extend(more.into_iter().map(|layer| Row { layer: layer.to_owned(), selected: false }).collect::<Vec<_>>());
-        rows.sort_by(|a, b| (b.selected, &a.layer).cmp(&(a.selected, &b.layer)));
-        rows
+        let round: BTreeSet<&str> = round.map(|(row, _)| row.layer.as_str()).collect();
+        self.with_named(add(rows(objects), &round, objects), objects)
+    }
+
+    /// A list with the layers that a refusal was about.
+    pub fn with_named(&self, rows: Vec<Row>, objects: &[Object]) -> Vec<Row> {
+        add(rows, &self.named.iter().map(String::as_str).collect(), objects)
     }
 
     /// Keeps these layers in the list from now on.
@@ -322,6 +319,7 @@ impl Form {
         // Loose lines make an outline together, nobody here knows how many of them.
         let what = if new.iter().all(|object| closed(object)) { "outline" } else { "line" };
         let place = if new.iter().all(inside) { "inside" } else { "in or round" };
+        let layer = shown(layer);
         format!("Layer {layer} was {was}, but now {} {what}{more} on it {lie} {place} your parts.", new.len())
     }
 
@@ -380,7 +378,7 @@ impl Form {
 
     /// What Nest asks for while layers have no role.
     pub fn open(&self, rows: &[Row]) -> Option<String> {
-        let open: Vec<&str> = rows.iter().filter(|row| self.role(row).is_none()).map(|row| label(&row.layer)).collect();
+        let open: Vec<&str> = rows.iter().filter(|row| self.role(row).is_none()).map(|row| shown(&row.layer)).collect();
         let (last, others) = open.split_last()?;
         Some(match others {
             [] => format!("Choose what layer {last} is"),
@@ -490,7 +488,7 @@ impl Form {
                 options.insert(0, CHOOSE.to_owned());
                 0
             });
-            controls.push(choice(&layer_id(&row.layer), label(&row.layer), options, chosen));
+            controls.push(choice(&layer_id(&row.layer), shown(&row.layer), options, chosen));
             if let Some(reason) = self.reason(row).filter(|_| role.is_none()) {
                 controls.push(DialogControl::InfoText { text: reason.clone(), align_h: None });
             }
@@ -533,9 +531,15 @@ fn layer_id(layer: &str) -> String {
     format!("{LAYER}{layer}")
 }
 
-/// How the panel calls a layer. Some exporters write one without a name.
-fn label(layer: &str) -> &str {
-    if layer.is_empty() { "(no name)" } else { layer }
+/// Adds these layers to a list as ones that are not selected, if it lacks them and the drawing has them.
+fn add(mut rows: Vec<Row>, layers: &BTreeSet<&str>, objects: &[Object]) -> Vec<Row> {
+    let there: BTreeSet<&str> = objects.iter().map(|object| object.layer.as_str()).collect();
+    let listed: BTreeSet<String> = rows.iter().map(|row| row.layer.clone()).collect();
+    let new = layers.iter().filter(|layer| there.contains(*layer) && !listed.contains(**layer));
+    let new = new.filter(|layer| !read::is_own_layer(layer));
+    rows.extend(new.map(|layer| Row { layer: (*layer).to_owned(), selected: false }));
+    rows.sort_by(|a, b| (b.selected, &a.layer).cmp(&(a.selected, &b.layer)));
+    rows
 }
 
 #[cfg(test)]

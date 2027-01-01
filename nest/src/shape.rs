@@ -187,7 +187,7 @@ impl Curve {
         [self.points[0], self.points[self.points.len() - 1]]
     }
 
-    fn new(points: Vec<P>) -> Option<Self> {
+    pub fn new(points: Vec<P>) -> Option<Self> {
         // Further out than 10,000 km the numbers are too coarse for a cut.
         let near = points.iter().flatten().all(|v| v.abs() <= 1e10);
         if points.is_empty() || points.len() > MOST || !near {
@@ -396,28 +396,55 @@ pub fn lies(path: &[P], ring: &[P], band: f64) -> Lies {
     }
     // Between two of its points a line may leave the outline and come back.
     for w in path.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        let d = [b[0] - a[0], b[1] - a[1]];
-        let side = |p: P| d[0] * (p[1] - a[1]) - d[1] * (p[0] - a[0]);
-        let mut cuts = vec![0.0, 1.0];
-        for (c, e) in edges(ring) {
-            let (s, t) = (side(c), side(e));
-            if (s > 0.0) != (t > 0.0) {
-                let k = s / (s - t);
-                let x = [c[0] + k * (e[0] - c[0]), c[1] + k * (e[1] - c[1])];
-                let along = (x[0] - a[0]) * d[0] + (x[1] - a[1]) * d[1];
-                cuts.push(along / (d[0] * d[0] + d[1] * d[1]));
-            }
-        }
-        cuts.retain(|t| (0.0..=1.0).contains(t));
-        cuts.sort_by(f64::total_cmp);
-        let halfway = |w: &[f64]| (w[0] + w[1]) / 2.0;
-        let mut between = cuts.windows(2).map(halfway);
-        if between.any(|t| see([a[0] + t * d[0], a[1] + t * d[1]])) {
+        let cuts = cuts(w[0], w[1], ring);
+        if cuts.windows(2).any(|c| see(middle(c[0], c[1]))) {
             return found;
         }
     }
     found
+}
+
+/// The two ends of a line, and where it cuts a ring between them.
+fn cuts(a: P, b: P, ring: &[P]) -> Vec<P> {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let side = |p: P| d[0] * (p[1] - a[1]) - d[1] * (p[0] - a[0]);
+    let mut cuts = vec![0.0, 1.0];
+    for (c, e) in edges(ring) {
+        let (s, t) = (side(c), side(e));
+        if (s > 0.0) != (t > 0.0) {
+            let k = s / (s - t);
+            let x = [c[0] + k * (e[0] - c[0]), c[1] + k * (e[1] - c[1])];
+            let along = (x[0] - a[0]) * d[0] + (x[1] - a[1]) * d[1];
+            cuts.push(along / (d[0] * d[0] + d[1] * d[1]));
+        }
+    }
+    cuts.retain(|t| (0.0..=1.0).contains(t));
+    cuts.sort_by(f64::total_cmp);
+    let at = |t: f64| [a[0] + t * d[0], a[1] + t * d[1]];
+    cuts.into_iter().map(at).collect()
+}
+
+fn middle(a: P, b: P) -> P {
+    [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]
+}
+
+/// What is left of a path without the pieces that lie inside a ring.
+pub fn outside_of(path: &[P], ring: &[P], band: f64) -> Vec<Vec<P>> {
+    let mut left: Vec<Vec<P>> = vec![];
+    let mut goes_on = false;
+    for w in path.windows(2) {
+        for c in cuts(w[0], w[1], ring).windows(2) {
+            if lies(&[middle(c[0], c[1])], ring, band).inside {
+                goes_on = false;
+            } else if let Some(piece) = left.last_mut().filter(|_| goes_on) {
+                piece.push(c[1]);
+            } else {
+                left.push(c.to_vec());
+                goes_on = true;
+            }
+        }
+    }
+    left
 }
 
 /// The points and the numbers that fix a shape: moved as a whole, the first move with it and

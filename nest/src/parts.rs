@@ -7,7 +7,7 @@ use nestbolt_validator::Polygon;
 
 use crate::dxf;
 use crate::loose::Inner;
-use crate::names::{says_dimension, says_mark, says_pocket};
+use crate::names::{says_dimension, says_mark, says_pocket, shown};
 use crate::rims::{self, GAPS, chains, closed_path};
 use crate::shape::{Curve, JOIN, Lies, P, area, curve, far, kind, lies, middle_of, moved_by, same};
 use crate::{Geometry, Notice, Object, Role, Settings};
@@ -179,13 +179,19 @@ impl Found {
         self.outer.objects.iter().chain(holes).copied()
     }
 
-    /// Nearly every part has holes of its own, and then it is none. But a countersink has one, and
-    /// so has an opening with a piece drawn in it: a large one.
+    /// Whether it looks like a hole, as far as what is cut in it tells: a countersink or a cup has a
+    /// hole in its middle, and a figure 8 or an opening with pieces drawn in it has large ones. The
+    /// holes of a plate are small and lie anywhere.
     pub fn may_be_a_hole(&self) -> bool {
         match &self.holes[..] {
             [] => true,
-            [hole] => hole.area > 0.05 * self.outer.area,
-            _ => false,
+            [hole] => {
+                let middle = |[x0, y0, x1, y1]: [f64; 4]| [(x0 + x1) / 2.0, (y0 + y1) / 2.0];
+                let [x0, y0, x1, y1] = self.outer.bounds;
+                let off = far(middle(hole.bounds), middle(self.outer.bounds));
+                hole.area > 0.05 * self.outer.area || off < 0.02 * far([x0, y0], [x1, y1])
+            }
+            holes => holes.iter().map(|h| h.area).sum::<f64>() > 0.05 * self.outer.area,
         }
     }
 }
@@ -421,17 +427,17 @@ impl Drawing<'_> {
         let layers = objects.iter().map(|&i| self.objects[i].layer.as_str());
         let layers: BTreeSet<&str> = layers.collect();
         let more = if layers.len() == 1 { "" } else { "s" };
-        let layers = list(layers.into_iter().map(str::to_owned));
+        let layers = list(layers.into_iter().map(|l| shown(l).to_owned()));
         format!("layer{more} {layers}")
     }
 
     /// The layer of all these objects, if it has none of those that are needed besides: only then
-    /// may its role be changed for them.
+    /// may its role be changed for them. For a text.
     pub fn own_layer(&self, objects: &[usize], needed: &BTreeSet<usize>) -> Option<&str> {
         let layer = &self.objects[objects[0]].layer;
         let mut others = needed.iter().filter(|i| !objects.contains(i));
         let one = objects.iter().all(|&i| &self.objects[i].layer == layer);
-        (one && !others.any(|&i| &self.objects[i].layer == layer)).then_some(layer)
+        (one && !others.any(|&i| &self.objects[i].layer == layer)).then_some(shown(layer))
     }
 
     /// How to leave objects behind.
@@ -601,7 +607,7 @@ impl Drawing<'_> {
             if self.outlined.get_or_init(outlined).contains(layer) {
                 "Dimensions: move them to a layer of their own and leave that out.".into()
             } else {
-                format!("Dimensions: set {layer} to Leave out.")
+                format!("Dimensions: set {} to Leave out.", shown(layer))
             }
         })
     }
@@ -632,7 +638,7 @@ impl Drawing<'_> {
         let outline = |i: usize| &self.objects[i].layer == layer && self.is_cut(i) && !is_open(&i);
         let mark =
             if says_mark(layer) || says_pocket(layer) || !(0..self.objects.len()).any(outline) {
-                format!("set {layer} to Mark")
+                format!("set {} to Mark", shown(layer))
             } else {
                 "move it to a layer of its own and set that to Mark".into()
             };
@@ -938,9 +944,16 @@ impl Drawing<'_> {
                 outside.entry(kind(&o.geometry)).or_default().push(i);
             }
         }
-        // A hole that nobody has selected is not for leaving out with anything else.
-        let is_closed = |i: &usize| self.curves[*i].as_ref().is_none_or(|c| c.closed);
-        let needed = going(parts).chain(inside.iter().copied().filter(is_closed));
+        // A hole that nobody has selected is not for leaving out with anything else, nor is one of
+        // lines and arcs.
+        let lines: Vec<(usize, &Curve)> = (inside.iter())
+            .filter(|&&i| !says_mark(&self.objects[i].layer))
+            .filter_map(|&i| Some((i, self.curves[i].as_ref()?)))
+            .collect();
+        let rings = rims::ringed(&lines, GAPS[1]);
+        let is_hole =
+            |i: &usize| rings.contains(i) || self.curves[*i].as_ref().is_none_or(|c| c.closed);
+        let needed = going(parts).chain(inside.iter().copied().filter(is_hole));
         let needed: BTreeSet<usize> = needed.collect();
         let mut wrong: Vec<Notice> = wrong
             .iter()
@@ -964,7 +977,7 @@ impl Drawing<'_> {
             notes.push(self.about(&results, text));
         }
         for (layer, objects) in layers {
-            let text = format!("layer {layer} ({})", count(&objects, "object"));
+            let text = format!("layer {} ({})", shown(layer), count(&objects, "object"));
             notes.push(self.about(&objects, text));
         }
         for (kind, objects) in outside {

@@ -172,7 +172,7 @@ impl Nestbolt {
         let new: Vec<String> = list
             .iter()
             .filter(|(layer, role)| **role != panel::CHOOSE && listed.get(*layer) != Some(*role))
-            .map(|(layer, role)| format!("{layer} ({role})"))
+            .map(|(layer, role)| format!("{} ({role})", nest::shown(layer)))
             .collect();
         if !new.is_empty() {
             let new = new.join(", ");

@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::guess::guesses;
 use crate::loose::{Inner, gone_round, hull};
-use crate::names::says_dimension;
+use crate::names::{says_dimension, shown};
 use crate::parts::{Drawing, Found, Nested, Trouble, apart, going, is_result, list, short};
-use crate::rims::{self, GAPS, Rim, closed_path};
+use crate::rims::{self, CORNERS, GAPS, Rim, closed_path};
 use crate::shape::{Curve, P, area, far, lies};
 use crate::{Geometry, Notice, Object, Role};
 
@@ -60,7 +60,8 @@ impl Drawing<'_> {
                     .filter(|&i| &self.objects[i].layer == layer)
                     .collect();
                 let text = format!(
-                    "Layer {layer} has no role yet. Outlines and holes: choose Cut. What only goes along with a part: choose Mark. Anything else: choose Leave out."
+                    "Layer {} has no role yet. Outlines and holes: choose Cut. What only goes along with a part: choose Mark. Anything else: choose Leave out.",
+                    shown(layer)
                 );
                 (0.0, self.about(&on_it, text))
             }
@@ -195,7 +196,12 @@ impl Drawing<'_> {
             others.get_or_init(|| {
                 let mut all = rims_of(&|i| !needed.contains(&i) && !twice.contains_key(&i));
                 let holds = |r: &Rim, f: &Found| r.holds(&f.outer.ring, f.outer.bounds, band);
-                all.retain(|r| !(r.is_rough || r.is_net || found.iter().any(|f| holds(r, f))));
+                all.retain(|r| {
+                    // Of what can't be read only the box is known.
+                    let is_read = r.objects.iter().all(|&i| self.curves[i].is_some());
+                    let is_outline = is_read && !(r.is_rough || r.is_net);
+                    is_outline && !found.iter().any(|f| holds(r, f))
+                });
                 all
             })
         };
@@ -226,6 +232,18 @@ impl Drawing<'_> {
                 Kind::Unselected => vec![],
                 _ => all_rims_of(&stays),
             };
+            if kind == Kind::Stays {
+                // Somebody else's line that ends at a corner makes a tangle of a plate's sides. What
+                // is selected of it is looked at by itself.
+                let is_selected = |i: &usize| self.objects[*i].selected;
+                let mixed = rims.iter().filter(|r| {
+                    let selected = r.objects.iter().filter(|i| is_selected(i)).count();
+                    r.is_tangle() && (1..r.objects.len()).contains(&selected)
+                });
+                let own = mixed.flat_map(|r| r.objects.iter().copied().filter(is_selected));
+                let own: BTreeSet<usize> = own.collect();
+                rims.extend(all_rims_of(&|i| own.contains(&i)));
+            }
             if kind == Kind::Left {
                 rims.extend(left_rims.iter().cloned());
                 rims.sort_by(|a, b| a.objects.cmp(&b.objects));
@@ -260,6 +278,14 @@ impl Drawing<'_> {
                     Kind::Dimensions(_) => Some("dimensions"),
                 }
             };
+            let sides_of = |rim: &Rim| -> Vec<Rim> {
+                let curves =
+                    (rim.objects.iter()).filter_map(|&i| Some((i, self.curves[i].as_ref()?)));
+                let mut sides = rims::rims(&curves.collect::<Vec<_>>(), &CORNERS, 0.0);
+                sides.retain(|r| !r.is_net);
+                sides
+            };
+            let sides: Vec<OnceCell<Vec<Rim>>> = vec![OnceCell::new(); rims.len()];
             let mut held: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
             for (p, part) in found.iter().enumerate() {
                 let holds = |r: &usize| match r.checked_sub(closed) {
@@ -274,8 +300,19 @@ impl Drawing<'_> {
                     let wide = |a: &usize, b: &usize| rims[*a].width().total_cmp(&rims[*b].width());
                     stop = stop.into_iter().max_by(wide).into_iter().collect();
                 }
-                // Lines like these may be round a plate for any reason, and round a hole for one.
-                let counts = |r: &usize| part.may_be_a_hole() || *r < closed && !rims[*r].is_net;
+                // What is on a layer for dimensions goes round plates all the time. That is worth a
+                // word only if it closes, or all but its corners, or if the part looks like a hole.
+                let counts = |r: &usize| {
+                    let is_in =
+                        |sides: &Rim| sides.holds(&part.outer.ring, part.outer.bounds, band);
+                    !matches!(kind, Kind::Dimensions(_))
+                        || *r < closed && !rims[*r].is_net
+                        || part.may_be_a_hole()
+                        || sides[*r]
+                            .get_or_init(|| sides_of(&rims[*r]))
+                            .iter()
+                            .any(is_in)
+                };
                 for r in stay.into_iter().filter(counts).chain(stop) {
                     held.entry(r).or_default().push(p);
                 }
@@ -292,6 +329,13 @@ impl Drawing<'_> {
         }
         // What lies in a part may belong to it, but for lines that don't go along with it.
         needed.extend(inside.iter().filter(|i| !is_open(i)));
+        // Unlike a chain of dimensions, a plate whose corners are open has outlines in it.
+        let has_holes = |rim: &Rim| {
+            let holds = |r: &Rim| rim.holds(&r.ring, r.bounds, band);
+            left_rims
+                .iter()
+                .any(|r| !(r.is_rough || r.is_net) && holds(r))
+        };
         // Whether an outline reaches into a part, or lies in it `whole`.
         let lies_in_a_part = |rim: &Rim, whole: bool| {
             let curves = || rim.objects.iter().map(|&i| (i, self.curves[i].as_ref()));
@@ -305,8 +349,9 @@ impl Drawing<'_> {
                     return counts(&closed_path(&rim.ring));
                 }
                 let mut lines = curves().filter_map(|(i, c)| Some((i, c?)));
-                if rim.is_net {
-                    // An extension line that begins at a hole makes none of a net of dimensions.
+                if (rim.is_net || rim.is_rough) && !has_holes(rim) {
+                    // An extension line that begins at a hole makes none of a net of dimensions,
+                    // nor of dimensions that lead from one to the next round a part.
                     let lines: Vec<_> = lines.filter(|(_, c)| counts(&c.points)).collect();
                     !rims::rims(&lines, &GAPS, 0.5).is_empty()
                 } else if whole {
@@ -355,7 +400,14 @@ impl Drawing<'_> {
         }
         let is_unmet = |r: &Rim| unmet.iter().any(|u| u.objects[0] == r.objects[0]);
         let (mut asked, mut said) = (Grouped::new(), Grouped::new());
-        for (why, rim, parts) in told {
+        for (why, mut rim, parts) in told {
+            if why == "not selected" {
+                let objects = rim.objects.iter().copied();
+                let free: Vec<usize> = objects.filter(|&i| !self.objects[i].selected).collect();
+                if !free.is_empty() {
+                    rim.objects = free;
+                }
+            }
             let layer = self.objects[rim.objects[0]].layer.clone();
             let group = said.entry((layer, why)).or_default();
             group.outlines.push(rim.objects);
@@ -444,6 +496,7 @@ impl Drawing<'_> {
             return Err(wrong);
         }
         let say = |((layer, state), group): ((String, &str), Group)| {
+            let layer = shown(&layer);
             let Group {
                 outlines, parts, ..
             } = group;
@@ -478,6 +531,7 @@ impl Drawing<'_> {
             self.about(&objects, format!("{} {what}", lie(&parts)))
         };
         let stay = |(layer, rims): (&str, Vec<&Rim>)| {
+            let layer = shown(layer);
             let objects: Vec<usize> = rims.iter().flat_map(|r| r.objects.clone()).collect();
             let text = match rims.len() {
                 1 => format!("1 outline inside your parts is left out (layer {layer})."),
@@ -570,6 +624,7 @@ impl Drawing<'_> {
             let count = gone_round(&curves, &inner, &[], band).len();
             let more = if count == 1 { "" } else { "s" };
             objects.sort_unstable();
+            let layer = shown(layer);
             let leave = self.leave(&objects, &needed);
             let text = format!(
                 "Lines on layer {layer} go round {count} outline{more} but don't meet. A plate: close its corners. Dimensions or the drawing's frame: {leave}."
@@ -617,7 +672,7 @@ impl Drawing<'_> {
             let layers: BTreeSet<&str> = (ring.iter())
                 .map(|&i| self.objects[i].layer.as_str())
                 .collect();
-            let layers = list(layers.into_iter().map(str::to_owned));
+            let layers = list(layers.into_iter().map(|l| shown(l).to_owned()));
             let names = list(ring.iter().map(|&i| self.name(i)));
             let text = format!(
                 "A closed ring lies on layers {layers}, which have different roles: {names}. Put all of it on one layer: a hole on Cut, an engraving on Mark."
@@ -665,6 +720,7 @@ impl Drawing<'_> {
                 return None;
             }
             let more = if count == 1 { "" } else { "s" };
+            let layer = shown(layer);
             // One line alone round everything may be the inner one of a frame.
             let single = inner.len() == 1 && holes.is_empty();
             let text = match (frame.is_empty(), single) {
