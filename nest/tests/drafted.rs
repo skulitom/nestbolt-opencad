@@ -169,17 +169,58 @@ fn sheet(r: &mut Random) -> Sheet {
 #[test]
 fn every_sheet_has_an_answer() {
     let r = &mut Random(27);
+    let mut erased = 0;
     for n in 0..300 {
-        let sheet = sheet(r);
-        let end = followed(&sheet);
+        let mut sheet = sheet(r);
         // A frame of two lines looks like a plate in a frame: the text says which line to erase.
         let is_double = sheet.what.contains("\"lines\" on");
-        match end {
-            End::Right { .. } => {}
-            End::Stuck(why) if is_double && why.contains("erase the ") => {}
-            end => panic!("{n}: {}: {end:?}", sheet.what),
+        let end = match followed(&sheet) {
+            End::Stuck(why) if is_double => {
+                let last = why.rsplit(" | ").next().unwrap();
+                let line = if last.ends_with("erase the inner one.") {
+                    'G'
+                } else {
+                    assert!(last.ends_with("erase the outline round it."), "{n}: {why}");
+                    'F'
+                };
+                sheet.objects.retain(|o| !o.handle.starts_with(line));
+                erased += 1;
+                followed(&sheet)
+            }
+            end => end,
+        };
+        assert!(
+            matches!(end, End::Right { .. }),
+            "{n}: {}: {end:?}",
+            sheet.what
+        );
+    }
+    assert!(erased > 10, "{erased}");
+}
+
+/// The question about a border says how many plates lie in it. Dimensions side by side, whose ends
+/// all but meet, are no outlines.
+#[test]
+fn a_border_goes_round_plates_and_not_round_dimensions() {
+    let r = &mut Random(28);
+    let mut asked = 0;
+    for n in 0..1500 {
+        let sheet = sheet(r);
+        let objects = sheet.objects.iter();
+        let has_others = |o: &Object| o.layer == "BORDER" && o.handle != "F";
+        if sheet.what.contains("\"lines\" on") || objects.clone().any(has_others) {
+            continue;
+        }
+        let found = proposals(&sheet.objects);
+        if let Some(Err(question)) = found.get("BORDER").map(|p| &p.role) {
+            let plates = sheet.picked.len();
+            let others = if plates == 1 { "other" } else { "others" };
+            let says = format!("Goes round {plates} {others}.");
+            assert_eq!(question.reason, says, "{n}: {}", sheet.what);
+            asked += 1;
         }
     }
+    assert!(asked > 100, "{asked}");
 }
 
 /// Dimensions from the middles of two holes, left out: their lines reach into the plate, and make

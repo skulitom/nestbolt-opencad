@@ -285,6 +285,46 @@ fn lines_that_are_not_selected_are_told_where_there_may_be_holes() {
     ends(round(plate), "with 1 hole.");
 }
 
+/// Four lines round two holes whose ends all but meet, with a third line at each corner: that may
+/// be anything as long as nobody has selected it. Selected, or in an earlier layout, it stops.
+#[test]
+fn a_tangle_of_lines_is_told_only_where_it_is_not_selected() {
+    let drawn = |layer: &str, selected: bool| {
+        let lines = [
+            ([2.0, 0.0], [298.0, 0.0]),
+            ([300.0, 2.0], [300.0, 198.0]),
+            ([298.0, 200.0], [2.0, 200.0]),
+            ([0.0, 198.0], [0.0, 2.0]),
+            ([0.0, 0.0], [-30.0, -20.0]),
+            ([300.0, 0.0], [330.0, -20.0]),
+            ([300.0, 200.0], [330.0, 220.0]),
+            ([0.0, 200.0], [-30.0, 220.0]),
+        ];
+        let mut objects = vec![
+            circle("H0", "CUT", [60.0, 90.0], 20.0),
+            circle("H1", "CUT", [200.0, 90.0], 15.0),
+        ];
+        for (k, (a, b)) in lines.into_iter().enumerate() {
+            objects.push(line(&format!("S{k}"), layer, a, b));
+        }
+        objects[2..].iter_mut().for_each(|o| o.selected = selected);
+        objects
+    };
+    let cut = [("CUT", Role::Cut), ("X", Role::Mark)];
+    let told = of(&drawn("X", false), &cut).unwrap_or_else(|n| panic!("{n:?}"));
+    assert!(told.understood.ends_with("2 parts lie inside lines on layer X that are not selected. If they are holes, select those lines too."), "{}", told.understood);
+    for (layer, selected) in [("X", true), ("NEST_X", false)] {
+        let Err(notices) = of(&drawn(layer, selected), &cut) else {
+            panic!("{layer} went by")
+        };
+        assert!(
+            notices[0].text.starts_with("2 parts lie inside"),
+            "{}",
+            notices[0].text
+        );
+    }
+}
+
 /// Two plates without their bend lines: what goes along is not on that layer, so it may be left out.
 #[test]
 fn bend_lines_that_were_forgotten_may_be_selected_or_left_out() {
