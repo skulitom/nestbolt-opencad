@@ -274,3 +274,27 @@ fn a_text_that_leaves_its_part_is_mentioned() {
         );
     }
 }
+
+/// A hole on a layer whose name is empty, as some exporters write it.
+#[test]
+fn a_layer_without_a_name_is_a_layer() {
+    let objects = [
+        rect("P", "CUT", [0.0, 0.0], 400.0, 300.0),
+        circle("H", "", [100.0, 100.0], 20.0),
+        circle("I", "", [300.0, 200.0], 20.0),
+    ];
+    let found = proposals(&objects);
+    assert_eq!(found[""].role, Ok(Role::Cut));
+    assert_eq!(
+        found["CUT"].role.as_ref().unwrap_err().reason,
+        "Goes round 2 others."
+    );
+    let s = settings(&[("CUT", Role::Cut), ("", Role::Cut)]);
+    assert_eq!(parts_of(&objects, &s).unwrap(), ["P H I"]);
+    // The plate on it too, with a hole of another layer: it is asked about as well.
+    let turned = objects.map(|o| Object {
+        layer: if o.layer.is_empty() { "HOLES" } else { "" }.into(),
+        ..o
+    });
+    assert!(proposals(&turned)[""].role.is_err());
+}

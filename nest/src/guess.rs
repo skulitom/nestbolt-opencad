@@ -67,9 +67,9 @@ pub struct Guess {
     nested: BTreeSet<usize>,
 }
 
-/// An outline, by the layer it is on, or no name if it is drawn on several.
+/// An outline, by the layer it is on, or none if it is drawn on several.
 struct Outline<'a> {
-    layer: &'a str,
+    layer: Option<&'a str>,
     selected: bool,
     /// Not just a box round something.
     read: bool,
@@ -152,13 +152,13 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
         used
     };
     for (&(layer, selected), lines) in &lines {
-        let used = close(layer, selected, lines);
+        let used = close(Some(layer), selected, lines);
         let left = lines.iter().filter(|(i, _)| !used.contains(i));
         open[usize::from(selected)].extend(left);
     }
     // What is left may close together with lines of another layer.
     for (n, lines) in open.iter().enumerate() {
-        close("", n == 1, lines);
+        close(None, n == 1, lines);
     }
     let boxes = drawn.iter().filter_map(|&i| {
         let Geometry::Unsupported {
@@ -172,7 +172,7 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
         let [x0, y0, x1, y1] = crate::parts::rough(&objects[i].geometry)?;
         let [x, y] = origin;
         Some(Outline {
-            layer: &objects[i].layer,
+            layer: Some(&objects[i].layer),
             selected: selected(&i),
             read: false,
             rim: Rim::of_box(i, [x0 - x, y0 - y, x1 - x, y1 - y]),
@@ -210,9 +210,9 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
     }
     // The layers of what lies directly in an outline, its own too.
     let mut within: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
-    for (n, outline) in all.iter().enumerate().filter(|(_, o)| !o.layer.is_empty()) {
-        if let Some(outer) = around[n] {
-            within.entry(outer).or_default().insert(outline.layer);
+    for (outline, outer) in all.iter().zip(&around) {
+        if let (Some(layer), Some(outer)) = (outline.layer, outer) {
+            within.entry(*outer).or_default().insert(layer);
         }
     }
     // The loose lines of a layer, and the outermost outlines that they go round.
@@ -233,7 +233,7 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
     for ((layer, _), loose) in &mut loose {
         let round = gone_round(&loose.curves, &inner, gaps[0]);
         let round: Vec<&Outline> = round.into_iter().map(|n| outermost[n]).collect();
-        let foreign = round.iter().filter(|o| o.layer != *layer);
+        let foreign = round.iter().filter(|o| o.layer != Some(*layer));
         loose.others = foreign.count();
         let lines = loose.objects.iter().filter(|_| !round.is_empty());
         for &i in round.iter().flat_map(|o| &o.rim.objects).chain(lines) {
@@ -248,12 +248,12 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
     let is_line = |i: &usize| matches!(objects[*i].geometry, Geometry::Line { .. });
     let guess = |layer: &str| {
         let own: Vec<usize> = (0..all.len())
-            .filter(|&n| all[n].layer == layer && all[n].selected && all[n].read)
+            .filter(|&n| all[n].layer == Some(layer) && all[n].selected && all[n].read)
             .collect();
         let (mut round, mut others): (Vec<&Rim>, usize) = (vec![], 0);
         for &n in &own {
             let foreign = held[n].iter().map(|&n| &all[n]);
-            let foreign = foreign.filter(|o| o.selected && o.read && o.layer != layer);
+            let foreign = foreign.filter(|o| o.selected && o.read && o.layer != Some(layer));
             let mut held: Vec<&Rim> = foreign.map(|o| &o.rim).collect();
             if held.is_empty() {
                 continue;
@@ -269,8 +269,9 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
             }
             others += outer.len();
         }
-        let in_two =
-            |n: &&usize| around[**n].is_some_and(|a| all[a].layer != layer && within[&a].len() > 1);
+        let in_two = |n: &&usize| {
+            around[**n].is_some_and(|a| all[a].layer != Some(layer) && within[&a].len() > 1)
+        };
         let is_in_one = own.iter().any(|&n| around[n].is_some());
         let unclear: Vec<&Rim> = own.iter().filter(in_two).map(|&n| &all[n].rim).collect();
         // Among dimension lines, what is neither an arrow nor round a number.
@@ -285,7 +286,7 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
         let ring = |rim: &&&Rim| {
             let loose = rim.objects.len() > 2 && rim.objects.iter().all(is_line);
             let around = |o: &Outline| {
-                o.selected && o.read && (o.layer != layer || has_open) && holds(&o.rim, rim)
+                o.selected && o.read && (o.layer != Some(layer) || has_open) && holds(&o.rim, rim)
             };
             loose && all.iter().any(around)
         };
