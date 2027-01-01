@@ -82,6 +82,24 @@ fn a_circle_over_a_corner_hides_no_plate() {
             2,
             vec![bubble([0.0, 0.0], 45.0)],
         ),
+        // Only the box of a block is known, and most of it may be empty.
+        (
+            "the box of a block over two sides",
+            small(),
+            2,
+            vec![
+                object(
+                    "X",
+                    "DETAIL",
+                    unsupported("block", Some([-90.0, -90.0, 20.0, 90.0]), true),
+                ),
+                object(
+                    "Y",
+                    "DETAIL",
+                    unsupported("block", Some([-90.0, -90.0, 90.0, 30.0]), true),
+                ),
+            ],
+        ),
         (
             "a long part over one side",
             small(),
