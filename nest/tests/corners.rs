@@ -361,6 +361,31 @@ fn a_line_at_a_corner_makes_no_mark_of_a_plate() {
     }
 }
 
+/// Whole sides of a small plate are shorter than ends may be apart that are meant to meet. They go
+/// round its hole all the same, on one layer or on two.
+#[test]
+fn the_short_sides_of_a_small_plate_count() {
+    for (w, h, gap) in [(8.0, 6.0, 1.0), (12.0, 5.0, 1.8), (12.0, 6.0, 1.8)] {
+        for strays in 0..2 {
+            let mut all = sides("P", "PLATE", [0.0, 0.0], w, h, gap);
+            for k in [1, 3] {
+                all[k].layer = "SIDES".into();
+            }
+            if strays > 0 {
+                all.push(line("S", "PLATE", [-0.2, -0.2], [-9.0, -4.0]));
+            }
+            all.push(circle("H", "HOLES", [0.5 * w, 0.5 * h], 0.5));
+            let roles = [
+                ("PLATE", Role::Mark),
+                ("SIDES", Role::Mark),
+                ("HOLES", Role::Cut),
+            ];
+            let text = &refused(&all, &roles)[0].text;
+            assert!(text.contains("lies inside"), "{w} x {h}, {strays}: {text}");
+        }
+    }
+}
+
 /// What has cuts in it may still be a hole itself.
 #[test]
 fn holes_with_cuts_in_them_are_told() {

@@ -182,12 +182,35 @@ impl Chains {
     /// The box round what is left of a net when its loose ends are taken off, and whether that is
     /// one ring.
     fn net(&self, chain: &[usize], curves: &[&Curve]) -> Option<(Vec<P>, bool)> {
-        let mut left = chain.to_vec();
-        // The same line twice goes round nothing, nor does one so short that its ends are one point.
+        let (left, _) = self.without_loose_ends(chain.to_vec(), curves);
+        let points: Vec<P> = left
+            .iter()
+            .flat_map(|&i| curves[i].points.clone())
+            .collect();
+        let [x0, y0, x1, y1] = nestbolt_core::curves::bounds(&points);
+        let ring = vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        // A line so short that its ends are one point is no piece of a ring, but it may be a side of
+        // a small plate: the box is round it too.
+        let is_long =
+            |i: &usize| curves[*i].points.len() > 2 || self.ends[*i][0] != self.ends[*i][1];
+        let long = chain.iter().copied().filter(is_long).collect();
+        let (left, meeting) = self.without_loose_ends(long, curves);
+        // All of it still hangs together, so if no more than two ends meet anywhere it is one ring.
+        let is_ring = !left.is_empty() && meeting.values().all(|&ends| ends <= 2);
+        (!points.is_empty()).then_some((ring, is_ring))
+    }
+
+    /// The lines that are left, and how many of their ends meet at each point.
+    fn without_loose_ends(
+        &self,
+        mut left: Vec<usize>,
+        curves: &[&Curve],
+    ) -> (Vec<usize>, BTreeMap<usize, usize>) {
+        // The same line twice goes round nothing.
         let mut straight = BTreeSet::new();
         left.retain(|&i| {
             let [a, b] = self.ends[i];
-            curves[i].points.len() > 2 || a != b && straight.insert((a.min(b), a.max(b)))
+            curves[i].points.len() > 2 || straight.insert((a.min(b), a.max(b)))
         });
         let mut meeting: BTreeMap<usize, usize> = BTreeMap::new();
         for p in left.iter().flat_map(|&i| self.ends[i]) {
@@ -204,18 +227,9 @@ impl Chains {
                 stays
             });
             if left.len() == before {
-                break;
+                return (left, meeting);
             }
         }
-        let points: Vec<P> = left
-            .iter()
-            .flat_map(|&i| curves[i].points.clone())
-            .collect();
-        let [x0, y0, x1, y1] = nestbolt_core::curves::bounds(&points);
-        let ring = vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-        // All of it still hangs together, so if no more than two ends meet anywhere it is one ring.
-        let is_ring = meeting.values().all(|&ends| ends <= 2);
-        (!points.is_empty()).then_some((ring, is_ring))
     }
 }
 
