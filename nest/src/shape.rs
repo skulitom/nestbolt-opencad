@@ -532,3 +532,22 @@ pub fn landmarks(shape: &Geometry) -> (Vec<P>, Vec<f64>) {
         Geometry::Unsupported { .. } => (vec![], vec![]),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two outlines lie over a path, one of them over the other. Its corners stay where they are.
+    #[test]
+    fn a_path_is_left_without_what_lies_in_outlines() {
+        let path = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [20.0, 10.0]];
+        let over = |a: f64, b: f64| [[a, -1.0], [b, -1.0], [b, 1.0], [a, 1.0]];
+        let rings = [over(2.0, 8.0), over(3.0, 5.0)];
+        let inside = rings.iter().flat_map(|r| inside_of(&path, r, 1e-3));
+        let left = without(&path, inside.collect());
+        let corners = vec![[8.0, 0.0], [10.0, 0.0], [10.0, 10.0], [20.0, 10.0]];
+        assert_eq!(left, [vec![[0.0, 0.0], [2.0, 0.0]], corners]);
+        assert_eq!(without(&path, vec![]), [path.to_vec()]);
+        assert!(without(&path, vec![[0.0, 3.0]]).is_empty());
+    }
+}
