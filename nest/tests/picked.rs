@@ -215,28 +215,99 @@ fn channels(plates: usize, bends: bool) -> Vec<Object> {
 }
 
 #[test]
-fn the_bend_lines_of_others_are_none_of_their_business() {
+fn the_bend_lines_of_others_stop_nothing() {
     let roles = [("CUT", Role::Cut), ("BEND", Role::Mark)];
+    let says = |n: usize, marks: usize, then: &str| {
+        format!("{n} parts, 0 holes, {marks} marks. Largest part 100 x 100 mm with 0 holes.{then}")
+    };
     for bends in [false, true] {
         let objects = channels(5, bends);
         let prepared =
             of(&objects, &roles[..1 + usize::from(bends)]).unwrap_or_else(|n| panic!("{n:?}"));
-        // Plain plates, which might be holes: but these lines lie in other outlines.
-        let marks = if bends { "5 marks" } else { "0 marks" };
+        // They lie in other outlines, and so may the sides of a plate: that is worth a word.
+        let then = " 5 parts lie inside lines on layer BEND that are not selected. If they are holes, select those lines too.";
         assert_eq!(
             prepared.understood,
-            format!("5 parts, 0 holes, {marks}. Largest part 100 x 100 mm with 0 holes.")
+            says(5, if bends { 5 } else { 0 }, then)
         );
-        assert!(prepared.warnings.is_empty());
     }
-    // All the bend lines caught, and only some of the plates: the same.
+    // All the bend lines caught, and only some of the plates: no question either.
     let mut objects = channels(5, true);
     objects
         .iter_mut()
         .filter(|o| o.layer == "BEND")
         .for_each(|o| o.selected = true);
-    assert!(of(&objects, &roles).unwrap().warnings.is_empty());
     assert_eq!(proposals(&objects)["BEND"].role, Ok(Role::Mark));
+    let prepared = of(&objects, &roles).unwrap_or_else(|n| panic!("{n:?}"));
+    let then = " 5 parts lie inside lines on layer BEND that run through other outlines. If they are holes, close the corners of their plate.";
+    assert_eq!(prepared.understood, says(5, 5, then));
+}
+
+/// Centre lines through a whole drawing go round none of the plates between them.
+#[test]
+fn centre_lines_through_rows_of_plates_go_round_nothing() {
+    let mut objects = vec![];
+    for i in 0..9 {
+        let at = [320.0 * f64::from(i % 3), 220.0 * f64::from(i / 3)];
+        objects.push(rect(&format!("P{i}"), "CUT", at, 200.0, 100.0));
+    }
+    for k in 0..3 {
+        let (x, y) = (320.0 * f64::from(k), 220.0 * f64::from(k) + 50.0);
+        objects.push(line(&format!("B{k}"), "CENTER", [-10.0, y], [850.0, y]));
+        for x in [x + 30.0, x + 170.0] {
+            objects.push(line(&format!("B{x}"), "CENTER", [x, -10.0], [x, 550.0]));
+        }
+    }
+    assert_eq!(proposals(&objects)["CENTER"].role, Ok(Role::Mark));
+    let left = of(&objects, &[("CUT", Role::Cut), ("CENTER", Role::LeaveOut)]);
+    let left = left.unwrap_or_else(|n| panic!("{n:?}"));
+    assert!(
+        left.understood.ends_with("with 0 holes."),
+        "{}",
+        left.understood
+    );
+}
+
+/// One line may run through thousands of outlines. The program gives up on the plugin after 30 s;
+/// this takes a small part of a second.
+#[test]
+fn lines_through_thousands_of_outlines_are_quick() {
+    let row = |y: f64, size: f64, lines: usize| {
+        let (step, n) = (1.4 * size, lines as f64);
+        let outline = move |i: u32| {
+            let at = [step * f64::from(i), y];
+            rect(&format!("P{y}_{i}"), "CUT", at, size, size)
+        };
+        let line = move |k: usize| {
+            let y = y + size * (k as f64 + 0.5) / n;
+            line(&format!("B{y}"), "SCORE", [-step, y], [4000.0 * step, y])
+        };
+        (0..4000)
+            .map(outline)
+            .chain((0..lines).map(line))
+            .collect::<Vec<_>>()
+    };
+    // Through what is selected, and round it through two rows of holes that are not.
+    let through = row(0.0, 100.0, 6);
+    let mut round = [row(0.0, 3.0, 3), row(5000.0, 3.0, 3)].concat();
+    round
+        .iter_mut()
+        .for_each(|o| o.selected = o.layer == "SCORE");
+    round.extend((0..5).map(|i| {
+        let at = [8000.0 + 140.0 * f64::from(i), 2450.0];
+        rect(&format!("Q{i}"), "CUT", at, 100.0, 100.0)
+    }));
+    let started = std::time::Instant::now();
+    let roles = [proposals(&through), proposals(&round)].map(|p| p["SCORE"].role.clone());
+    let told = of(&round, &[("CUT", Role::Cut), ("SCORE", Role::Mark)]);
+    let took = started.elapsed().as_secs_f64();
+    assert!(took < 8.0, "{took} s");
+    assert_eq!(roles, [Ok(Role::Mark), Ok(Role::Mark)]);
+    let told = told.unwrap_or_else(|n| panic!("{n:?}")).understood;
+    assert!(
+        told.contains("5 parts lie inside lines on layer SCORE"),
+        "{told}"
+    );
 }
 
 /// Four lines that don't meet, round what is selected, and not selected themselves.

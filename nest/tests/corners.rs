@@ -138,6 +138,170 @@ fn a_circle_over_a_corner_hides_no_plate() {
     }
 }
 
+/// Plates of an assembly lap over each other, and so a whole side of one may lie in another.
+#[test]
+fn plates_over_the_sides_hide_no_plate() {
+    let roles = |role| [("PLATE", role), ("HOLES", Role::Cut)];
+    let over = |x: f64, y: f64, w: f64, h: f64| {
+        unselected(rect(&format!("X{x}{y}"), "OTHER", [x, y], w, h))
+    };
+    let ends = [
+        over(-570.0, 0.0, 600.0, 300.0),
+        over(570.0, 0.0, 600.0, 300.0),
+    ];
+    let sides = [
+        over(-20.0, -270.0, 640.0, 300.0),
+        over(-20.0, 270.0, 640.0, 300.0),
+    ];
+    let drawn = |others: &[&[Object]]| [&plate()[..], &discs(), &others.concat()].concat();
+    // Two sides left are a good part of a plate.
+    for others in [&ends, &sides] {
+        let all = drawn(&[others]);
+        let question = proposals(&all)["PLATE"].role.clone().expect_err("a plate");
+        assert_eq!(question.reason, "Goes round 3 others but isn't closed.");
+        let notices = refused(&all, &roles(Role::Mark));
+        assert!(
+            notices[0].text.contains("on layer PLATE that don't meet"),
+            "{}",
+            notices[0].text
+        );
+    }
+    // Nothing left may be another plate's bend lines: no question, and never no word.
+    let mut all = drawn(&[&ends, &sides]);
+    assert_eq!(proposals(&all)["PLATE"].role, Ok(Role::Mark));
+    let text = said(&all, &roles(Role::Mark));
+    let says = "3 parts lie inside lines on layer PLATE that run through other outlines. If they are holes, close the corners of their plate.";
+    assert!(text.ends_with(says), "{text}");
+    let text = said(&all, &roles(Role::LeaveOut));
+    assert!(
+        text.ends_with("3 parts lie inside lines on layer PLATE that are left out."),
+        "{text}"
+    );
+    // Partly selected it is said once.
+    all[0].selected = false;
+    let text = said(&all, &roles(Role::Mark));
+    assert_eq!(text.matches("lie inside").count(), 1, "{text}");
+    assert!(
+        text.contains("on layer PLATE that are not selected"),
+        "{text}"
+    );
+}
+
+/// Plates whose corners don't meet, with one to four other outlines laid over their edges.
+#[test]
+fn whatever_lies_over_the_edges_the_holes_are_told() {
+    let r = &mut Random(1234);
+    let (mut stopped, mut told) = (0, 0);
+    for n in 0..800 {
+        let (w, h) = (r.within(250.0, 700.0), r.within(180.0, 400.0));
+        let mut objects = sides("P", "PLATE", [0.0, 0.0], w, h, r.within(6.0, 25.0));
+        let at = [[50.0, 50.0], [w - 50.0, 50.0], [0.5 * w, h - 50.0]];
+        for (k, at) in at.into_iter().enumerate() {
+            objects.push(circle(&format!("H{k}"), "HOLES", at, 10.0));
+        }
+        for k in 0..1 + n % 4 {
+            // Each reaches some way in, and covers a part of the side or all of it.
+            let (into, deep) = (r.within(2.0, 30.0), r.within(20.0, 200.0));
+            let (from, long) = (r.within(-0.3, 0.5), r.within(0.3, 1.6));
+            let (at, [u, v]) = match r.below(4) {
+                0 => ([from * w, into - deep], [long * w, deep]),
+                1 => ([from * w, h - into], [long * w, deep]),
+                2 => ([into - deep, from * h], [deep, long * h]),
+                _ => ([w - into, from * h], [deep, long * h]),
+            };
+            objects.push(unselected(rect(&format!("X{k}"), "OTHER", at, u, v)));
+        }
+        for (selected, role, lines) in [
+            (true, Role::Mark, "that run through other outlines"),
+            (true, Role::LeaveOut, "that are left out"),
+            (false, Role::Mark, "that are not selected"),
+        ] {
+            objects[..4].iter_mut().for_each(|o| o.selected = selected);
+            match of(&objects, &[("PLATE", role), ("HOLES", Role::Cut)]) {
+                Ok(prepared) => {
+                    let says = format!("3 parts lie inside lines on layer PLATE {lines}.");
+                    let text = prepared.understood;
+                    assert!(text.contains(&says), "{n}, {role:?}: {text}");
+                    told += 1;
+                }
+                Err(notices) => {
+                    let text = &notices[0].text;
+                    assert!(role == Role::Mark && selected, "{n}, {role:?}: {text}");
+                    let says = "3 parts lie inside lines on layer PLATE that don't meet.";
+                    assert!(text.starts_with(says), "{n}: {text}");
+                    stopped += 1;
+                }
+            }
+        }
+    }
+    assert!(told > 1600 && stopped > 700, "{told} {stopped}");
+}
+
+/// A plate whose four sides lie in other outlines may be their bend lines, so nobody is asked. Then
+/// it is told, whatever else ends at its corners and takes the sides away from what is looked at.
+#[test]
+fn a_question_that_is_not_asked_is_told() {
+    let r = &mut Random(4321);
+    let (mut asked, mut told) = (0, 0);
+    for n in 0..500 {
+        let (w, h) = (r.within(150.0, 700.0), r.within(120.0, 400.0));
+        let mut objects = sides("P", "PLATE", [0.0, 0.0], w, h, r.within(3.0, 25.0));
+        for side in objects.clone() {
+            let Geometry::Line { start, end } = side.geometry else {
+                continue;
+            };
+            for [x, y] in [start, end] {
+                // Lines of somebody else begin near each end of a side.
+                for _ in 0..r.below(4) {
+                    let from = [x + r.within(-3.0, 3.0), y + r.within(-3.0, 3.0)];
+                    let away = |v: f64, size: f64| if v < 0.5 * size { -1.0 } else { 1.0 };
+                    let (u, v) = (r.within(0.0, 30.0), r.within(3.0, 30.0));
+                    let to = [from[0] + away(x, w) * u, from[1] + away(y, h) * v];
+                    let handle = format!("D{}", objects.len());
+                    objects.push(unselected(line(&handle, "A1", from, to)));
+                }
+            }
+        }
+        for (k, at) in [[45.0, 45.0], [w - 45.0, 45.0], [0.5 * w, h - 45.0]]
+            .into_iter()
+            .enumerate()
+        {
+            objects.push(circle(&format!("H{k}"), "HOLES", at, 8.0));
+        }
+        for (k, into) in [25.0, 25.0, 25.0, r.within(2.0, 30.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let [x, y, u, v] = [
+                [-20.0, into - 100.0, w + 40.0, 100.0],
+                [-20.0, h - into, w + 40.0, 100.0],
+                [into - 100.0, -20.0, 100.0, h + 40.0],
+                [w - into, r.within(-20.0, 0.5 * h), 100.0, h],
+            ][k];
+            objects.push(unselected(rect(&format!("X{k}"), "OTHER", [x, y], u, v)));
+        }
+        if proposals(&objects)["PLATE"].role.is_err() {
+            asked += 1;
+            continue;
+        }
+        for role in [Role::Mark, Role::LeaveOut] {
+            if let Ok(prepared) = of(&objects, &[("PLATE", role), ("HOLES", Role::Cut)]) {
+                let text = prepared.understood;
+                let mut sentences = text
+                    .split(". ")
+                    .filter(|s| s.contains("3 parts lie inside"));
+                let is_told = sentences.any(|s| s.contains("on layer PLATE"));
+                assert!(is_told, "{n}, {role:?}: {text}");
+                // What is left out was answered for.
+                let is_open = text.contains("run through other outlines");
+                assert!(!(is_open && role == Role::LeaveOut), "{n}: {text}");
+                told += 1;
+            }
+        }
+    }
+    assert!(asked > 10 && told > 400, "{asked} {told}");
+}
+
 /// What has cuts in it may still be a hole itself.
 #[test]
 fn holes_with_cuts_in_them_are_told() {

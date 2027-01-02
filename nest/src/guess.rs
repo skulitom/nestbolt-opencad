@@ -3,7 +3,7 @@
 //! where a layer goes round another one's outlines there is no guess, and the person chooses.
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::loose::{Inner, gone_round};
+use crate::loose::{Inner, are_left, gone_round};
 use crate::names::{says_cut, says_dimension, says_mark, says_pocket, shown};
 use crate::parts::is_result;
 use crate::rims::{Rim, rims, ringed};
@@ -60,8 +60,16 @@ pub fn proposals(objects: &[Object]) -> BTreeMap<String, Proposal> {
     guesses(objects).into_iter().map(proposal).collect()
 }
 
+/// A question that is not asked: the lines may belong to outlines beside the selection. If they
+/// don't, these are the holes of a plate, so whoever nests them has to say it.
+pub struct Withheld {
+    pub lines: Vec<usize>,
+    pub round: Vec<usize>,
+}
+
 /// The same for this side.
 pub struct Guess {
+    pub withheld: Option<Withheld>,
     pub role: Result<Role, Doubt>,
     selected: bool,
     nested: BTreeSet<usize>,
@@ -81,7 +89,7 @@ struct Outline<'a> {
 struct Loose<'a> {
     objects: Vec<usize>,
     curves: Vec<&'a Curve>,
-    /// How many outlines of other layers they go round.
+    /// How many outlines of other layers they go round, if that is worth a question.
     others: usize,
 }
 
@@ -223,7 +231,7 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
         .map(|n| &all[n])
         .collect();
     let inner: Vec<Inner> = outermost.iter().map(|o| o.rim.inner()).collect();
-    // Outlines beside the selection: what runs through them has nothing to do with it.
+    // Outlines beside the selection: what runs through them may belong to them.
     let is_beside = |n: &usize| {
         let Outline { rim, read, .. } = &all[*n];
         let is_outline = *read && !(rim.is_rough || rim.is_net);
@@ -240,11 +248,21 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
             loose.curves.push(*c);
         }
     }
-    for ((layer, _), loose) in &mut loose {
-        let round = gone_round(&loose.curves, &inner, &beside, gaps[0]);
+    let mut withheld: BTreeMap<&str, Withheld> = BTreeMap::new();
+    for ((layer, selected), loose) in &mut loose {
+        let round = gone_round(&loose.curves, &inner, gaps[0]);
+        let is_foreign = |n: &&usize| outermost[**n].layer != Some(*layer);
+        let foreign = round.iter().filter(is_foreign).count();
+        if *selected && foreign > 0 {
+            if are_left(&loose.curves, &inner, &round, &beside, gaps[0]) {
+                loose.others = foreign;
+            } else {
+                let objects = round.iter().flat_map(|&n| &outermost[n].rim.objects);
+                let (lines, round) = (loose.objects.clone(), objects.copied().collect());
+                withheld.insert(layer, Withheld { lines, round });
+            }
+        }
         let round: Vec<&Outline> = round.into_iter().map(|n| outermost[n]).collect();
-        let foreign = round.iter().filter(|o| o.layer != Some(*layer));
-        loose.others = foreign.count();
         let lines = loose.objects.iter().filter(|_| !round.is_empty());
         for &i in round.iter().flat_map(|o| &o.rim.objects).chain(lines) {
             nested.entry(&objects[i].layer).or_default().insert(i);
@@ -390,6 +408,7 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
             },
             selected,
             nested: nested.get(layer).cloned().unwrap_or_default(),
+            withheld: selected.then(|| withheld.remove(layer)).flatten(),
         };
         guesses.insert(layer.to_owned(), guess);
     }

@@ -263,6 +263,20 @@ fn only_outlines_in_a_part_are_called_outlines() {
         text.contains("with 2 holes.") && !text.contains("outline"),
         "{text}"
     );
+    // Arrowheads can't be read, and are none either.
+    let mut arrowed = objects.clone();
+    for (k, [x, y]) in [[0.0, -10.0], [40.0, -10.0], [-10.0, 0.0], [-10.0, 30.0]]
+        .into_iter()
+        .enumerate()
+    {
+        let solid = unsupported("solid", Some([x - 1.0, y - 1.0, x + 1.0, y + 1.0]), true);
+        arrowed.push(object(&format!("A{k}"), "A1", solid));
+    }
+    let text = said(&arrowed);
+    assert!(
+        text.contains("with 2 holes.") && !text.contains("outline"),
+        "{text}"
+    );
     // An opening of four lines, one corner of it where the first extension line begins.
     let c = [[40.0, 29.4], [90.0, 29.4], [90.0, 60.0], [40.0, 60.0]];
     objects.remove(1);
@@ -274,4 +288,26 @@ fn only_outlines_in_a_part_are_called_outlines() {
         Err(notices) => notices[0].text.clone(),
     };
     assert!(text.contains("1 outline"), "{text}");
+}
+
+/// A border and the strips in it, all on one layer and left out: one sentence is enough.
+#[test]
+fn a_border_with_its_strips_is_told_once() {
+    let mut objects = vec![rect("F", "BORDER", [0.0, 0.0], 574.0, 400.0)];
+    for (k, y) in [20.0, 40.0, 370.0, 385.0].into_iter().enumerate() {
+        objects.push(line(&format!("G{k}"), "BORDER", [0.0, y], [574.0, y]));
+    }
+    for i in 0..6 {
+        let at = [
+            90.0 + 130.0 * f64::from(i % 3),
+            110.0 + 120.0 * f64::from(i / 3),
+        ];
+        objects.push(rect(&format!("P{i}"), "CUT", at, 100.0, 60.0));
+    }
+    let s = settings(&[("CUT", Role::Cut), ("BORDER", Role::LeaveOut)]);
+    let text = prepare(&objects, &s)
+        .unwrap_or_else(|n| panic!("{n:?}"))
+        .understood;
+    let says = "with 0 holes. 6 parts lie inside an outline on layer BORDER that is left out.";
+    assert!(text.ends_with(says), "{text}");
 }

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::rims::chains;
-use crate::shape::{Curve, P, far, lies, outside_of};
+use crate::shape::{Curve, P, far, inside_of, lies, without};
 
 /// The full turn, in steps of about half a degree, and in words of 64 of them.
 const TURN: usize = 64 * WORDS;
@@ -28,6 +28,10 @@ const FURTHER: f64 = 0.01;
 /// less than five degrees.
 const SHORT: f64 = 0.2;
 const REACH: f64 = 12.0;
+
+/// What has to be left of the turn without the stretches that lie in other outlines: two sides of
+/// a plate leave more, and the bend lines of another plate nothing.
+const LEFT: usize = TURN / 4;
 
 type Edge = [P; 2];
 
@@ -54,26 +58,10 @@ struct Chain {
     size: f64,
 }
 
-/// Those that the lines go round. None of them lies in another one. `others` are the outlines
-/// beside them.
-///
-/// What lies in an outline, like a bend line, goes round nothing. The side of a plate that passes
-/// through the circle of a detail or through another plate goes on beyond it.
-pub fn gone_round(lines: &[&Curve], inner: &[Inner], others: &[Inner], band: f64) -> Vec<usize> {
-    let outlines = Sorted::new(inner.iter().chain(others));
-    let cut: Vec<(&Curve, Option<Vec<Curve>>)> = (lines.iter())
-        .map(|l| (*l, outlines.cut(l, band)))
-        .collect();
-    let lines: Vec<&Curve> = (cut.iter())
-        .flat_map(|(line, pieces)| match pieces {
-            None => vec![*line],
-            Some(pieces) => pieces.iter().collect(),
-        })
-        .collect();
-    let mut known = HashSet::new();
-    let chains: Vec<Chain> = (chains(&lines, band).chains.iter())
-        .filter_map(|chain| chain_of(chain.iter().map(|&n| lines[n]), &mut known))
-        .collect();
+/// Those that the lines go round. None of them lies in another one.
+pub fn gone_round(lines: &[&Curve], inner: &[Inner], band: f64) -> Vec<usize> {
+    let lines = past(lines, inner, band);
+    let chains = chains_of(&lines, band);
     let hull = hull(lines.iter().flat_map(|l| l.points.clone()).collect());
     let near = Near::new(&chains);
     let goes_round = |n: &usize| {
@@ -83,6 +71,42 @@ pub fn gone_round(lines: &[&Curve], inner: &[Inner], others: &[Inner], band: f64
         corners(ring).iter().all(is_within) && near.go_round(bounds)
     };
     (0..inner.len()).filter(goes_round).collect()
+}
+
+/// Whether a good part of the lines that go `round` some outlines is left without the stretches
+/// that lie in `others`. This never tells whether they go round, only whose they may be.
+pub fn are_left(
+    lines: &[&Curve],
+    inner: &[Inner],
+    round: &[usize],
+    others: &[Inner],
+    band: f64,
+) -> bool {
+    let others = Sorted::new(others);
+    let left = past(lines, inner, band);
+    let left: Vec<Curve> = left.iter().flat_map(|l| others.cut(l, band)).collect();
+    let chains = chains_of(&left.iter().collect::<Vec<_>>(), band);
+    let near = Near::new(&chains);
+    let is_left = |n: &usize| near.turn(inner[*n].bounds).0.covered() > LEFT;
+    round.iter().any(is_left)
+}
+
+/// What runs through an outline, like a centre line or a bend line, goes round nothing.
+fn past<'a>(lines: &[&'a Curve], inner: &[Inner], band: f64) -> Vec<&'a Curve> {
+    let outlines = Sorted::new(inner);
+    let past = |l: &&Curve| {
+        !outlines
+            .near(l)
+            .any(|o| lies(&l.points, o.ring, band).inside)
+    };
+    lines.iter().copied().filter(past).collect()
+}
+
+fn chains_of(lines: &[&Curve], band: f64) -> Vec<Chain> {
+    let mut known = HashSet::new();
+    (chains(lines, band).chains.iter())
+        .filter_map(|chain| chain_of(chain.iter().map(|&n| lines[n]), &mut known))
+        .collect()
 }
 
 /// `None` if another one lies there.
@@ -122,10 +146,7 @@ fn class(size: f64) -> i32 {
 struct Sorted<'a>(BTreeMap<i32, Vec<Inner<'a>>>);
 
 impl<'a> Sorted<'a> {
-    fn new<'b>(outlines: impl Iterator<Item = &'b Inner<'a>>) -> Self
-    where
-        'a: 'b,
-    {
+    fn new(outlines: &[Inner<'a>]) -> Self {
         let mut sorted: BTreeMap<i32, Vec<Inner>> = BTreeMap::new();
         for outline in outlines {
             let class = class(size(outline.bounds));
@@ -137,10 +158,10 @@ impl<'a> Sorted<'a> {
         Self(sorted)
     }
 
-    /// The pieces of a line that lie in none of them. `None`: all of it does, in one piece.
-    fn cut(&self, line: &Curve, band: f64) -> Option<Vec<Curve>> {
+    /// Those whose box a line comes near.
+    fn near(&self, line: &Curve) -> impl Iterator<Item = &Inner<'a>> {
         let [x0, y0, x1, y1] = line.bounds;
-        let near = self.0.iter().flat_map(|(class, outlines)| {
+        self.0.iter().flat_map(move |(class, outlines)| {
             let widest = 2_f64.powi(class + 1);
             let first = outlines.partition_point(|o| o.bounds[0] < x0 - widest);
             let near = outlines[first..]
@@ -150,15 +171,19 @@ impl<'a> Sorted<'a> {
                 let [_, b, c, d] = o.bounds;
                 c >= x0 && b <= y1 && d >= y0
             })
-        });
-        let mut left: Option<Vec<Vec<P>>> = None;
-        for o in near.filter(|o| lies(&line.points, o.ring, band).inside) {
-            let before = left.unwrap_or_else(|| vec![line.points.clone()]);
-            let pieces = before.iter().flat_map(|p| outside_of(p, o.ring, band));
-            left = Some(pieces.collect());
-        }
-        let curves = |left: Vec<Vec<P>>| left.into_iter().filter_map(Curve::new);
-        left.map(|left| curves(left).filter(|c| !c.is_dot()).collect())
+        })
+    }
+
+    /// What is left of a line without the stretches that lie in them. Each of them looks at the line
+    /// as it was drawn: one line may run through thousands.
+    fn cut(&self, line: &Curve, band: f64) -> Vec<Curve> {
+        let inside = self
+            .near(line)
+            .flat_map(|o| inside_of(&line.points, o.ring, band));
+        let left = without(&line.points, inside.collect()).into_iter();
+        left.filter_map(Curve::new)
+            .filter(|c| !c.is_dot())
+            .collect()
     }
 }
 
@@ -191,6 +216,13 @@ impl<'a> Near<'a> {
 
     /// Whether they cover enough of the turn round an outline.
     fn go_round(&self, bounds: [f64; 4]) -> bool {
+        let (turn, seen) = self.turn(bounds);
+        let covered = turn.covered();
+        covered > CORNER || covered > HALF && covered >= two_widest(middle(bounds), seen) + THIRD
+    }
+
+    /// What they cover of it, until it is more than a corner can, and the sides that do.
+    fn turn(&self, bounds: [f64; 4]) -> (Turn, Vec<&Edge>) {
         let (middle, least) = (middle(bounds), SHORT * size(bounds));
         let mut turn = Turn::default();
         let mut seen: Vec<&Edge> = vec![];
@@ -210,12 +242,11 @@ impl<'a> Near<'a> {
                     seen.push(edge);
                 }
                 if turn.covered() > CORNER {
-                    return true;
+                    return (turn, seen);
                 }
             }
         }
-        let covered = turn.covered();
-        covered > HALF && covered >= two_widest(middle, seen) + THIRD
+        (turn, seen)
     }
 }
 

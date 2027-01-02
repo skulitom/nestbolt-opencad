@@ -396,16 +396,18 @@ pub fn lies(path: &[P], ring: &[P], band: f64) -> Lies {
     }
     // Between two of its points a line may leave the outline and come back.
     for w in path.windows(2) {
+        let halfway = |t: &[f64]| (t[0] + t[1]) / 2.0;
         let cuts = cuts(w[0], w[1], ring);
-        if cuts.windows(2).any(|c| see(middle(c[0], c[1]))) {
+        let mut between = cuts.windows(2).map(halfway);
+        if between.any(|t| see(on_the_way(w, t))) {
             return found;
         }
     }
     found
 }
 
-/// The two ends of a line, and where it cuts a ring between them.
-fn cuts(a: P, b: P, ring: &[P]) -> Vec<P> {
+/// Where a line cuts a ring, as shares of its length, with its two ends.
+fn cuts(a: P, b: P, ring: &[P]) -> Vec<f64> {
     let d = [b[0] - a[0], b[1] - a[1]];
     let side = |p: P| d[0] * (p[1] - a[1]) - d[1] * (p[0] - a[0]);
     let mut cuts = vec![0.0, 1.0];
@@ -420,29 +422,45 @@ fn cuts(a: P, b: P, ring: &[P]) -> Vec<P> {
     }
     cuts.retain(|t| (0.0..=1.0).contains(t));
     cuts.sort_by(f64::total_cmp);
-    let at = |t: f64| [a[0] + t * d[0], a[1] + t * d[1]];
-    cuts.into_iter().map(at).collect()
+    cuts
 }
 
-fn middle(a: P, b: P) -> P {
-    [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]
+fn on_the_way(line: &[P], t: f64) -> P {
+    [0, 1].map(|n| line[0][n] + t * (line[1][n] - line[0][n]))
 }
 
-/// What is left of a path without the pieces that lie inside a ring.
-pub fn outside_of(path: &[P], ring: &[P], band: f64) -> Vec<Vec<P>> {
-    let mut left: Vec<Vec<P>> = vec![];
-    let mut goes_on = false;
-    for w in path.windows(2) {
+/// The stretches of a path that lie inside a ring: 2.5 is half way from its third point to the next.
+pub fn inside_of(path: &[P], ring: &[P], band: f64) -> Vec<[f64; 2]> {
+    let mut inside = vec![];
+    for (n, w) in path.windows(2).enumerate() {
         for c in cuts(w[0], w[1], ring).windows(2) {
-            if lies(&[middle(c[0], c[1])], ring, band).inside {
-                goes_on = false;
-            } else if let Some(piece) = left.last_mut().filter(|_| goes_on) {
-                piece.push(c[1]);
-            } else {
-                left.push(c.to_vec());
-                goes_on = true;
+            if lies(&[on_the_way(w, (c[0] + c[1]) / 2.0)], ring, band).inside {
+                inside.push([n as f64 + c[0], n as f64 + c[1]]);
             }
         }
+    }
+    inside
+}
+
+/// What is left of a path without these stretches.
+pub fn without(path: &[P], mut stretches: Vec<[f64; 2]>) -> Vec<Vec<P>> {
+    let end = (path.len() - 1) as f64;
+    stretches.push([end, end]);
+    stretches.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let at = |t: f64| {
+        let n = (t as usize).min(path.len() - 2);
+        on_the_way(&path[n..], t - n as f64)
+    };
+    let (mut left, mut from) = (vec![], 0.0);
+    for [start, stop] in stretches {
+        if start > from {
+            let between = from as usize + 1..start.ceil() as usize;
+            let mut piece = vec![at(from)];
+            piece.extend_from_slice(&path[between]);
+            piece.push(at(start));
+            left.push(piece);
+        }
+        from = f64::max(from, stop);
     }
     left
 }
