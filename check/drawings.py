@@ -662,6 +662,12 @@ def neighbours():
          layers={'PLATE': 'leave', 'HOLES': 'cut'}, select=picked, must_say=['3 parts lie inside lines on layer PLATE that are left out'],
          guess={'outcome': 'either', 'must_name': [], 'must_name_one_of': [['layer:PLATE']], 'must_say': ['lie inside lines on layer PLATE']})
 
+    d, picked = plate(12)
+    d.rect(-570, 0, 600, 300, 'OTHER'), d.rect(570, 0, 600, 300, 'OTHER')
+    make('plates_over_two_sides', d, (400, 300), 'the same plate in a row of plates that lap over each other: both short sides lie in the plates beside it, which are not selected',
+         layers={'PLATE': 'leave', 'HOLES': 'cut'}, select=picked, must_say=['3 parts lie inside lines on layer PLATE that are left out'],
+         guess={'outcome': 'either', 'must_name': [], 'must_name_one_of': [['layer:PLATE']], 'must_say': ['lie inside lines on layer PLATE']})
+
     d, picked = plate(.6)
     d.line((0, -.5), (0, -17), 'OTHER'), d.line((600, -.5), (600, -17), 'OTHER'), d.line((0, -15), (600, -15), 'OTHER')
     make('dimension_at_a_corner', d, (400, 300), 'the same with corners open by 0.6, and a dimension that is not selected begins at two of them: as marks the sides would leave three discs', 'refuse', layers={'PLATE': 'mark', 'HOLES': 'cut'}, select=picked,
