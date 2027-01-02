@@ -12,6 +12,7 @@ The JSON is the order (all lengths in the drawing's own units) and the answer we
   expect.missing           {part name: copies} that cannot be placed and must be reported
   expect.left_out          handles that stay behind and must be named
   expect.one_of            groups of identical objects: one goes, the others are named
+  expect.must_say          words that the panel must show although it nests: what may be meant otherwise
   expect.must_name         handles a refusal must name; must_name_one_of: at least one of each group, "layer:NAME" standing for a layer; must_not_name: innocent ones
 Handles start at A000, so that none can be mistaken for a number in a message.
 """
@@ -19,6 +20,7 @@ import json
 import math
 import os
 import random
+import re
 import sys
 
 import ezdxf
@@ -588,6 +590,123 @@ def named_like_dimensions():
     make('dimension_arrows', d, (700, 500), 'dimensions taken apart, with arrows of three lines each: four plates, and the arrows are neither plates nor holes', layers={'CUT': 'cut', 'DIM': 'leave'}, copies=2)
 
 
+def neighbours():
+    """Some plates picked out of a drawing of many, and drawing sheets: what belongs to the others, or to the sheet, doesn't get in the way."""
+    for name, own in (('picked_between_bends', False), ('picked_with_own_bends', True)):
+        d = Drawing(CUT=1, BEND=5)
+        for y in (0, 400):
+            d.rect(0, y, 2000, 160), d.line((0, y + 40), (2000, y + 40), 'BEND'), d.line((0, y + 120), (2000, y + 120), 'BEND')
+        picked = []
+        for i in range(5):
+            x = 700 + 130 * i
+            picked += d.part(f'P{i + 1}', [d.rect(x, 230, 100, 100), d.circle(x + 50, 280, 6 + i)], [d.line((x, 250), (x + 100, 250), 'BEND')] if own else [], holes=1)
+        make(name, d, (700, 400), 'five small plates picked between two long channels with bend lines: the channels are none of their business', layers={'CUT': 'cut', **({'BEND': 'mark'} if own else {})},
+             select=picked, copies=2, guess={'outcome': 'nest'})
+
+    d = Drawing(CUT=1, BEND=5)
+    for i in range(9):
+        x, y = 250 * (i % 3), 150 * (i // 3)
+        tray = [d.rect(x, y, 200, 100), d.circle(x + 100, y + 50, 8)], [d.line((x + 20, y), (x + 20, y + 100), 'BEND'), d.line((x, y + 20), (x + 200, y + 20), 'BEND')]
+        if i == 4:
+            picked = d.part('tray', *tray, holes=1)
+    make('picked_middle_of_nine', d, (600, 400), 'the middle one of nine trays with two bend lines each', layers={'CUT': 'cut', 'BEND': 'mark'}, select=picked, guess={'outcome': 'nest'})
+
+    def sizes(d, x, y, w, h, layer):
+        """Sizes below and at the left, taken apart to lines."""
+        for p, q in (((x, y - 10), (x + w, y - 10)), ((x, y - 2), (x, y - 11)), ((x + w, y - 2), (x + w, y - 11)), ((x - 10, y), (x - 10, y + h)), ((x - 2, y), (x - 11, y)), ((x - 2, y + h), (x - 11, y + h))):
+            d.line(p, q, layer)
+
+    d = Drawing(CUT=1, A1=3)
+    for i in range(9):
+        x, y = 160 * (i % 3), 120 * (i // 3)
+        plate = [d.rect(x, y, 120, 80), d.circle(x + 90, y + 60, 6)]
+        sizes(d, x, y, 120, 80, 'A1')
+        if i == 4:
+            picked = d.part('plate', plate, holes=1)
+    make('picked_among_dimensions', d, (500, 300), 'one of nine plates with their sizes as plain lines on A1, which are not selected', select=picked, guess={'outcome': 'nest'})
+
+    for name, gap in (('picked_in_open_frame', 20), ('picked_in_frame', 0)):
+        d = Drawing(CUT=1, FRAME=8)
+        picked = []
+        for i in range(3):
+            picked += d.part(f'P{i + 1}', [d.rect(150 * i, 0, 100, 60), d.circle(150 * i + 30, 30, 5 + i)], holes=1)
+        a, b, x, y = -100, -100, 600, 300
+        sides = [d.line(p, q, 'FRAME') for p, q in (((a + gap, b), (x - gap, b)), ((x, b + gap), (x, y - gap)), ((x - gap, y), (a + gap, y)), ((a, y - gap), (a, b + gap)))]
+        if gap:
+            make(name, d, (500, 300), 'three plates in a frame of four lines with open corners; the frame is not selected', select=picked, guess={'outcome': 'nest'})
+        else:
+            make(name, d, (500, 300), 'the same with a frame that closes: it may be a plate, so the panel must offer its layer, and left out it is out of the way', layers={'CUT': 'cut', 'FRAME': 'leave'}, select=picked,
+                 guess={'outcome': 'refuse', 'must_name': [], 'must_name_one_of': [['layer:FRAME', *H(*sides)]]})
+
+    d = Drawing(PLATE=7, HOLES=1)
+    for p, q in (((14, 0), (186, 0)), ((200, 14), (200, 106)), ((186, 120), (14, 120)), ((0, 106), (0, 14))):
+        d.line(p, q, 'PLATE')
+    picked = d.part('disc 1', [d.circle(40, 40, 8, 'HOLES')]) + d.part('disc 2', [d.circle(150, 70, 14, 'HOLES')]) + d.part('sound', [d.rect(260, 0, 90, 60, 'HOLES'), d.circle(280, 20, 5, 'HOLES')], holes=1)
+    make('holes_without_their_plate', d, (600, 400), 'two circles are selected and the four lines round them are not: two discs, or the holes of a plate that was forgotten? It must be said before anything is placed', layers={'HOLES': 'cut'},
+         select=picked, must_say=['2 parts lie inside lines on layer PLATE that are not selected'], guess={'outcome': 'nest'})
+
+    def corners(d, w, h, gap):
+        """A plate of four lines on PLATE whose corners are open."""
+        return [d.line(p, q, 'PLATE') for p, q in (((gap, 0), (w - gap, 0)), ((w, gap), (w, h - gap)), ((w - gap, h), (gap, h)), ((0, h - gap), (0, gap)))]
+
+    def plate(gap):
+        d = Drawing(PLATE=7, HOLES=1, OTHER=3)
+        picked = H(*corners(d, 600, 300, gap))
+        for i, c in enumerate(((60, 60), (540, 60), (300, 250))):
+            picked += d.part(f'disc {i + 1}', [d.circle(*c, 10, 'HOLES')])
+        return d, picked
+
+    d, picked = plate(12)
+    d.circle(0, 0, 45, 'OTHER')
+    make('detail_over_a_corner', d, (400, 300), 'a plate of four lines whose corners are open by 12, and its holes. The circle of a detail, not selected, lies over one corner. Asked about; and left out by mistake, it is told before anything is placed',
+         layers={'PLATE': 'leave', 'HOLES': 'cut'}, select=picked, must_say=['3 parts lie inside lines on layer PLATE that are left out'],
+         guess={'outcome': 'either', 'must_name': [], 'must_name_one_of': [['layer:PLATE']], 'must_say': ['lie inside lines on layer PLATE']})
+
+    d, picked = plate(12)
+    d.rect(-570, 0, 600, 300, 'OTHER'), d.rect(570, 0, 600, 300, 'OTHER')
+    make('plates_over_two_sides', d, (400, 300), 'the same plate in a row of plates that lap over each other: both short sides lie in the plates beside it, which are not selected',
+         layers={'PLATE': 'leave', 'HOLES': 'cut'}, select=picked, must_say=['3 parts lie inside lines on layer PLATE that are left out'],
+         guess={'outcome': 'either', 'must_name': [], 'must_name_one_of': [['layer:PLATE']], 'must_say': ['lie inside lines on layer PLATE']})
+
+    d, picked = plate(.6)
+    d.line((0, -.5), (0, -17), 'OTHER'), d.line((600, -.5), (600, -17), 'OTHER'), d.line((0, -15), (600, -15), 'OTHER')
+    make('dimension_at_a_corner', d, (400, 300), 'the same with corners open by 0.6, and a dimension that is not selected begins at two of them: as marks the sides would leave three discs', 'refuse', layers={'PLATE': 'mark', 'HOLES': 'cut'}, select=picked,
+         must_name_one_of=[['layer:PLATE']], guess=ask('PLATE'))
+
+    d = Drawing(PLATE=7, CUT=1)
+    corners(d, 600, 300, 12)
+    picked = [h for i, x in enumerate((100, 350)) for h in d.part(f'figure {i + 1}', [d.rect(x, 60, 100, 180), d.rect(x + 25, 80, 50, 50), d.rect(x + 25, 170, 50, 50)], holes=2)]
+    make('figures_without_their_plate', d, (600, 400), 'the house number 88 is selected and the plate that it is cut from is not: each 8 has two holes of its own, and may still be one', layers={'CUT': 'cut'}, select=picked,
+         must_say=['2 parts lie inside lines on layer PLATE that are not selected'], guess={'outcome': 'nest'})
+
+    for name, border in (('sheet_with_strips', 'BORDER'), ('sheet_with_border_apart', 'FRAME')):
+        d = Drawing(CUT=1, BORDER=8, **({} if border == 'BORDER' else {border: 8}))
+        for i in range(6):
+            x, y = 90 + 130 * (i % 3), 110 + 120 * (i // 3)
+            d.part(f'P{i + 1}', [d.rect(x, y, 100, 60), d.circle(x + 30, y + 30, 5 + i)], holes=1)
+        d.rect(0, 0, 574, 400, border)
+        for p, q in (((0, 40), (574, 40)), ((0, 20), (574, 20)), ((200, 0), (200, 40)), ((400, 0), (400, 40)), ((0, 385), (574, 385)), ((0, 370), (574, 370))):
+            d.line(p, q, 'BORDER')
+        make(name, d, (500, 400), f'a drawing sheet with its border on {border}, a title strip and a revision strip, left out as the panel advises', layers={'CUT': 'cut', 'BORDER': 'leave', border: 'leave'}, copies=2, guess=ask(border))
+
+    d = Drawing(CUT=1, HOLES=5, A1=3)
+    for i in range(3):
+        x = 280 * i
+        holes = [(x + 40, 30), (x + 150, 90)]
+        d.part(f'B{i + 1}', [d.rect(x, 0, 200, 120), [d.circle(*c, 8 + i / 2, 'HOLES') for c in holes]], holes=2)
+        stroke = lambda u, v: d.line((u - 1.5, v - 1.5), (u + 1.5, v + 1.5), 'A1')  # as EXPLODE leaves it at each end
+        for (px, py), at in [(holes[0], 10), (holes[1], 18), ((x + 200, 0), 26)]:
+            d.line((x, -at), (px, -at), 'A1'), d.line((x, -.625), (x, -at - 1.25), 'A1'), d.line((px, py - .625), (px, -at - 1.25), 'A1'), stroke(x, -at), stroke(px, -at)
+        for (px, py), at in [(holes[0], 10), (holes[1], 18), ((x, 120), 26)]:
+            d.line((x - at, 0), (x - at, py), 'A1'), d.line((x - .625, 0), (x - at - 1.25, 0), 'A1'), d.line((px - .625, py), (x - at - 1.25, py), 'A1'), stroke(x - at, 0), stroke(x - at, py)
+    make('dimensions_from_hole_middles', d, (700, 400), 'three brackets with their sizes and hole distances taken apart to lines on A1, measured from the middles of the holes: left out as the panel advises', layers={'CUT': 'cut', 'HOLES': 'cut', 'A1': 'leave'}, copies=2,
+         guess=ask('CUT'))
+
+    d = Drawing(CUT=1, NOTHING=3)
+    d.part('plate', [d.rect(0, 0, 400, 300), d.circle(100, 100, 20, 'NOTHING'), d.circle(300, 200, 20, 'NOTHING')], holes=2)
+    make('layer_without_a_name', d, (500, 400), 'two holes whose layer has an empty name, as some exporters write it', layers={'CUT': 'cut', '': 'cut'}, guess=ask('CUT'), extra={'nameless': 'NOTHING'})
+
+
 def job32():
     """32 different parts as a workshop's drawing has them: frame, notes, part numbers, bend lines, holes and slots on layers of their own."""
     r = random.Random(259)
@@ -677,13 +796,20 @@ def main(folder=OUT, names=()):
     asking()
     dimensioned()
     named_like_dimensions()
+    neighbours()
     job32()
     workshop()
     os.makedirs(folder, exist_ok=True)
     for name, (doc, order, change) in ALL.items():
         if names and name not in names:
             continue
-        doc.saveas(os.path.join(folder, name + '.dxf'))
+        path = os.path.join(folder, name + '.dxf')
+        doc.saveas(path)
+        if 'nameless' in order:  # ezdxf writes no empty name
+            with open(path, encoding='utf-8', newline='') as f:
+                head, rest = f.read().split('ENTITIES', 1)
+            with open(path, 'w', encoding='utf-8', newline='') as f:
+                f.write(head + 'ENTITIES' + re.sub(rf"(?m)^{order['nameless']}(?=\r?$)", '', rest))
         for end, o in (('.json', order), ('.guess.json', as_guess(doc, order, change))):
             with open(os.path.join(folder, name + end), 'w', encoding='utf-8', newline='\n') as f:
                 json.dump(o, f, indent=1)

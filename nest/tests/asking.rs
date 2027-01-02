@@ -386,13 +386,18 @@ fn holes_do_not_leave_a_plate_that_does_not_close() {
                 .iter_mut()
                 .for_each(|o| o.selected = selected);
             let s = settings(&[("PLATE", Role::Mark), ("HOLES", Role::Cut)]);
-            let notices = parts_of(&objects, &s).expect_err("loose holes");
-            let and = ["select it too", "set PLATE to Cut"][usize::from(selected)];
-            let says = format!(
-                "2 parts lie inside lines on layer PLATE that don't meet. A plate: close its corners and {and}. Dimensions or the drawing's frame: set PLATE to Leave out."
-            );
-            assert_eq!((notices.len(), &notices[0].text), (1, &says));
-            assert_eq!(notices[0].handles.len(), lines.len());
+            if selected {
+                let notices = parts_of(&objects, &s).expect_err("loose holes");
+                let says = "2 parts lie inside lines on layer PLATE that don't meet. A plate: close its corners and set PLATE to Cut. Dimensions or the drawing's frame: set PLATE to Leave out.";
+                assert_eq!((notices.len(), notices[0].text.as_str()), (1, says));
+                assert_eq!(notices[0].handles.len(), lines.len());
+            } else {
+                // They may be anything of the plates beside, so it is said and doesn't stop.
+                let p = prepare(&objects, &s).unwrap_or_else(|n| panic!("{n:?}"));
+                let says = "2 parts lie inside lines on layer PLATE that are not selected. If they are holes, select those lines too.";
+                assert!(p.understood.ends_with(says), "{}", p.understood);
+                assert_eq!(p.warnings[0].handles.len(), lines.len());
+            }
             // Left out by the person it may stay, and that is said.
             let s = settings(&[("PLATE", Role::LeaveOut), ("HOLES", Role::Cut)]);
             let p = prepare(&objects, &s).unwrap_or_else(|n| panic!("{n:?}"));

@@ -187,7 +187,7 @@ impl Curve {
         [self.points[0], self.points[self.points.len() - 1]]
     }
 
-    fn new(points: Vec<P>) -> Option<Self> {
+    pub fn new(points: Vec<P>) -> Option<Self> {
         // Further out than 10,000 km the numbers are too coarse for a cut.
         let near = points.iter().flatten().all(|v| v.abs() <= 1e10);
         if points.is_empty() || points.len() > MOST || !near {
@@ -396,28 +396,73 @@ pub fn lies(path: &[P], ring: &[P], band: f64) -> Lies {
     }
     // Between two of its points a line may leave the outline and come back.
     for w in path.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        let d = [b[0] - a[0], b[1] - a[1]];
-        let side = |p: P| d[0] * (p[1] - a[1]) - d[1] * (p[0] - a[0]);
-        let mut cuts = vec![0.0, 1.0];
-        for (c, e) in edges(ring) {
-            let (s, t) = (side(c), side(e));
-            if (s > 0.0) != (t > 0.0) {
-                let k = s / (s - t);
-                let x = [c[0] + k * (e[0] - c[0]), c[1] + k * (e[1] - c[1])];
-                let along = (x[0] - a[0]) * d[0] + (x[1] - a[1]) * d[1];
-                cuts.push(along / (d[0] * d[0] + d[1] * d[1]));
-            }
-        }
-        cuts.retain(|t| (0.0..=1.0).contains(t));
-        cuts.sort_by(f64::total_cmp);
-        let halfway = |w: &[f64]| (w[0] + w[1]) / 2.0;
+        let halfway = |t: &[f64]| (t[0] + t[1]) / 2.0;
+        let cuts = cuts(w[0], w[1], ring);
         let mut between = cuts.windows(2).map(halfway);
-        if between.any(|t| see([a[0] + t * d[0], a[1] + t * d[1]])) {
+        if between.any(|t| see(on_the_way(w, t))) {
             return found;
         }
     }
     found
+}
+
+/// Where a line cuts a ring, as shares of its length, with its two ends.
+fn cuts(a: P, b: P, ring: &[P]) -> Vec<f64> {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let side = |p: P| d[0] * (p[1] - a[1]) - d[1] * (p[0] - a[0]);
+    let mut cuts = vec![0.0, 1.0];
+    for (c, e) in edges(ring) {
+        let (s, t) = (side(c), side(e));
+        if (s > 0.0) != (t > 0.0) {
+            let k = s / (s - t);
+            let x = [c[0] + k * (e[0] - c[0]), c[1] + k * (e[1] - c[1])];
+            let along = (x[0] - a[0]) * d[0] + (x[1] - a[1]) * d[1];
+            cuts.push(along / (d[0] * d[0] + d[1] * d[1]));
+        }
+    }
+    cuts.retain(|t| (0.0..=1.0).contains(t));
+    cuts.sort_by(f64::total_cmp);
+    cuts
+}
+
+fn on_the_way(line: &[P], t: f64) -> P {
+    [0, 1].map(|n| line[0][n] + t * (line[1][n] - line[0][n]))
+}
+
+/// The stretches of a path that lie inside a ring: 2.5 is half way from its third point to the next.
+pub fn inside_of(path: &[P], ring: &[P], band: f64) -> Vec<[f64; 2]> {
+    let mut inside = vec![];
+    for (n, w) in path.windows(2).enumerate() {
+        for c in cuts(w[0], w[1], ring).windows(2) {
+            if lies(&[on_the_way(w, (c[0] + c[1]) / 2.0)], ring, band).inside {
+                inside.push([n as f64 + c[0], n as f64 + c[1]]);
+            }
+        }
+    }
+    inside
+}
+
+/// What is left of a path without these stretches.
+pub fn without(path: &[P], mut stretches: Vec<[f64; 2]>) -> Vec<Vec<P>> {
+    let end = (path.len() - 1) as f64;
+    stretches.push([end, end]);
+    stretches.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let at = |t: f64| {
+        let n = (t as usize).min(path.len() - 2);
+        on_the_way(&path[n..], t - n as f64)
+    };
+    let (mut left, mut from) = (vec![], 0.0);
+    for [start, stop] in stretches {
+        if start > from {
+            let between = from as usize + 1..start.ceil() as usize;
+            let mut piece = vec![at(from)];
+            piece.extend_from_slice(&path[between]);
+            piece.push(at(start));
+            left.push(piece);
+        }
+        from = f64::max(from, stop);
+    }
+    left
 }
 
 /// The points and the numbers that fix a shape: moved as a whole, the first move with it and
@@ -485,5 +530,24 @@ pub fn landmarks(shape: &Geometry) -> (Vec<P>, Vec<f64>) {
             (points.collect(), vec![*height])
         }
         Geometry::Unsupported { .. } => (vec![], vec![]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two outlines lie over a path, one of them over the other. Its corners stay where they are.
+    #[test]
+    fn a_path_is_left_without_what_lies_in_outlines() {
+        let path = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [20.0, 10.0]];
+        let over = |a: f64, b: f64| [[a, -1.0], [b, -1.0], [b, 1.0], [a, 1.0]];
+        let rings = [over(2.0, 8.0), over(3.0, 5.0)];
+        let inside = rings.iter().flat_map(|r| inside_of(&path, r, 1e-3));
+        let left = without(&path, inside.collect());
+        let corners = vec![[8.0, 0.0], [10.0, 0.0], [10.0, 10.0], [20.0, 10.0]];
+        assert_eq!(left, [vec![[0.0, 0.0], [2.0, 0.0]], corners]);
+        assert_eq!(without(&path, vec![]), [path.to_vec()]);
+        assert!(without(&path, vec![[0.0, 3.0]]).is_empty());
     }
 }

@@ -900,6 +900,23 @@ class Checks:
         program.command("LINE 0,900 50,900")
         self.say("a line drawn elsewhere does not matter", self.place().startswith("Placed to"))
 
+        def discs(doc):
+            model = doc.modelspace()
+            return [model.add_circle(at, 10, dxfattribs={"layer": "HOLES"}) for at in ((60, 60), (540, 60), (300, 250))]
+        self.own("discs", ("HOLES",), discs, width=2000, height=1000)
+        text = self.nest()
+        self.say("three discs are nested", "3 of 3 copies" in text, text)
+        for side in ("12,0 588,0", "600,12 600,288", "588,300 12,300", "0,288 0,12"):
+            program.command(f"LINE {side}")
+        self.refused("Place after the sides of a plate were drawn round them", "3 parts lie inside lines", self.place)
+        # Whoever draws has nothing selected any more.
+        program.must(program.act("select", handles=[disc.dxf.handle for disc in self.chosen]))
+        program.command("NEST")
+        text = self.nest()
+        self.say("Nest tells it", "3 parts lie inside lines" in text and "3 of 3 copies" in text, text)
+        program.command("LINE 0,900 50,900")
+        self.say("and what it has told keeps nobody from placing", self.place().startswith("Placed to"))
+
     def stopping(self):
         program = self.program
         self.ready(seconds=30)

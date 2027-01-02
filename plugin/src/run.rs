@@ -290,8 +290,12 @@ fn speak(shared: &Shared, number: u64, tab: u64, sender: &dyn PluginRequestSende
                 let text = run.text(true);
                 let refused = matches!(run.phase, Phase::Refused(_));
                 drawing.said = None;
+                let relisted = drawing.relisted;
                 // Posted with the state still locked: a newer run's text is always sent after this one.
-                state.show_text(sender, tab);
+                match relisted && shown == Some(tab) {
+                    true => state.show(sender, tab),
+                    false => state.show_text(sender, tab),
+                }
                 if over {
                     let _ = sender.post(match refused {
                         true => PluginRequest::PushError(text),

@@ -93,8 +93,8 @@ fn survey(host: &mut dyn HostApi, state: &mut State, tab: u64) -> Result<(Vec<Dr
     let last = state.last.as_ref();
     let drawing = state.drawings.entry(tab).or_insert_with(|| Drawing::new(unit, last));
     drawing.take_unit(unit);
-    drawing.rows = panel::rows(&objects);
     drawing.form.look(&objects);
+    drawing.rows = drawing.form.rows(&objects);
     drawing.selected = selected;
     Ok((originals, objects))
 }
@@ -172,7 +172,7 @@ impl Nestbolt {
         let new: Vec<String> = list
             .iter()
             .filter(|(layer, role)| **role != panel::CHOOSE && listed.get(*layer) != Some(*role))
-            .map(|(layer, role)| format!("{layer} ({role})"))
+            .map(|(layer, role)| format!("{} ({role})", nest::shown(layer)))
             .collect();
         if !new.is_empty() {
             let new = new.join(", ");
@@ -253,14 +253,19 @@ impl Nestbolt {
             // What the person has said of a layer was not about an outline that is new on it.
             let asked = form.cloned().and_then(|mut form| {
                 form.look(&objects);
-                form.first_help(&panel::rows(&objects))
+                form.first_help(&form.rows(&objects))
             });
             if let Some(asked) = asked {
                 return Err(not_placed(&asked).into());
             }
-            if let Err(notices) = nest::prepare(&objects, &run.settings) {
-                let first = notices.first().map_or("", |notice| &notice.text);
-                return Err(Refusal { text: not_placed(first), handles: run::handles(&notices) });
+            // What is only told has to be read before anything is placed, like all that Nest has said.
+            let is_new = |warning: &nest::Notice| run.warnings.iter().all(|known| known.text != warning.text);
+            let new = match nest::prepare(&objects, &run.settings) {
+                Err(notices) => notices,
+                Ok(prepared) => prepared.warnings.into_iter().filter(is_new).collect(),
+            };
+            if let Some(first) = new.first() {
+                return Err(Refusal { text: not_placed(&first.text), handles: run::handles(&new) });
             }
         }
         let (right, others) = place::right_of(&now);
@@ -310,7 +315,7 @@ impl Nestbolt {
         if let Some((objects, selected)) = read {
             let mut drawing = Drawing::new(unit, state.last.as_ref());
             drawing.form.look(&objects);
-            (drawing.rows, drawing.selected) = (panel::rows(&objects), selected);
+            (drawing.rows, drawing.selected) = (drawing.form.rows(&objects), selected);
             state.drawings.insert(tab, drawing);
         } else if let Some(drawing) = state.drawings.get_mut(&tab) {
             drawing.take_unit(unit);

@@ -18,6 +18,7 @@ mod shape;
 
 pub use guess::{Proposal, Question};
 pub use model::*;
+pub use names::shown;
 
 /// The parts of a selection, each proved alone (see README, "What it refuses").
 pub struct Prepared {

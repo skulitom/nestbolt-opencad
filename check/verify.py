@@ -327,7 +327,7 @@ def check(original, saved, trace, order, message=''):
             fault('LAYER', f'layer {n} is missing')
         elif geom.layer_colour(after, n) != geom.layer_colour(before, l):
             fault('LAYER', f'layer {n} has another colour than {l}')
-        elif after.layers.get(n).dxf.linetype != before.layers.get(l).dxf.linetype:
+        elif l in before.layers and after.layers.get(n).dxf.linetype != before.layers.get(l).dxf.linetype:  # a layer without a name is in no table
             r.notes.append(f'layer {n} has the linetype {after.layers.get(n).dxf.linetype}, {l} has {before.layers.get(l).dxf.linetype}')
     r.notes += [f'{n} copied objects have another {key} than their originals' for key, n in lines.items()]
 
@@ -414,6 +414,9 @@ def check(original, saved, trace, order, message=''):
         fault('SHEET', f'the sheet numbers of the trace do not fit the rectangles: {sorted(pairs, key=str)}')
 
     # 7. What stayed behind, and the rest of the expected answer.
+    for words in want.get('must_say', []) if want else []:
+        if words not in ' '.join(message.split()):
+            fault('SAID', f'nobody is told: "{words}"')
     behind = set(want['left_out']) if want else {h for h, why in left.items() if 'layer is left out' not in why or not truth.told}
     behind |= {h for h, k in same_as.items() if h != k and k in {m for p in parts for m in canon(p.members)}}
     if behind and trace['left_out'] is None:

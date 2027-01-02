@@ -143,7 +143,9 @@ class Result:
         f = (d - to) / d
         self.move(j, (p.x - q.x) * f, (p.y - q.y) * f)
 
-    def check(self, tag, message=''):
+    def check(self, tag, message=None):
+        if message is None:  # what a right panel says
+            message = '. '.join(self.order.get('expect', {}).get('must_say', []))
         saved, trace = (os.path.join(RUN, f'{self.name}.{tag}.{x}') for x in ('dxf', 'trace.json'))
         self.doc.saveas(saved)
         with open(trace, 'w', encoding='utf-8') as f:
@@ -589,6 +591,10 @@ def main():
                 del r.order['expect']
             r.trace['copies'] = [{'part': 1, 'number': 1, 'sheet': 1, 'turn_deg': 0, 'shift': [0, 0], 'members': r.order['selected'][:2]}]
             tell('REFUSE' in dict(r.check('misread').faults), f'REFUSE   nested without the hole on NEST_CUT [{n}, {"with" if hand else "without"} the answer]')
+    r = Result('holes_without_their_plate').place()
+    for words in ('3 parts, 1 hole, 0 marks.', None):
+        codes = sorted({c for c, _ in r.check('unsaid', words).faults})
+        tell(('SAID' in codes) == (words is not None), f'SAID     holes may have been nested as parts, and the panel {"says nothing" if words else "says so"} -> {", ".join(codes) or "PASSED"}')
     f = refusal('hole_not_selected', '', {'copies': [{'part': 1, 'number': 1, 'sheet': 1, 'turn_deg': 0, 'shift': [0, 0], 'members': ['A001', 'A002']}]})
     tell('REFUSE' in dict(f.faults), 'REFUSE   nested although a hole was not selected')
     f = refusal('open_outline', 'Open outline at A001, A004 and A005.')
