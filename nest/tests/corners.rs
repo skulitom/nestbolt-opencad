@@ -302,6 +302,24 @@ fn a_question_that_is_not_asked_is_told() {
     assert!(asked > 10 && told > 400, "{asked} {told}");
 }
 
+/// A plate without holes, its corners a little open, in a frame. A line that ends at one of them
+/// makes no mark of it: the frame would be the part.
+#[test]
+fn a_line_at_a_corner_makes_no_mark_of_a_plate() {
+    let frame = || rect("F", "FRAME", [-60.0, -60.0], 720.0, 420.0);
+    for gap in [0.1, 0.3, 0.45] {
+        let stray = |k: &str, [x, y]: P, by: f64| line(k, "PLATE", [x, y], [x + by, y + by]);
+        let one = vec![stray("S", [-0.3 * gap, -0.3 * gap], -20.0)];
+        let two = [&one[..], &[stray("T", [600.0, 300.0], 20.0)]].concat();
+        for strays in [vec![], one, two] {
+            let plate = sides("P", "PLATE", [0.0, 0.0], 600.0, 300.0, gap);
+            let all = [&plate[..], &strays, &[frame()]].concat();
+            let question = proposals(&all)["PLATE"].role.clone();
+            assert!(question.is_err(), "{gap} with {} lines", strays.len());
+        }
+    }
+}
+
 /// What has cuts in it may still be a hole itself.
 #[test]
 fn holes_with_cuts_in_them_are_told() {

@@ -20,6 +20,8 @@ pub struct Rim {
     pub is_rough: bool,
     /// More than two ends meet somewhere in it, and its ring is only the box round it.
     pub is_net: bool,
+    /// Such a net, but with its loose ends off it is one ring: a plate with a line at a corner.
+    pub is_ring: bool,
 }
 
 impl Rim {
@@ -31,6 +33,7 @@ impl Rim {
             ring,
             is_rough: false,
             is_net: false,
+            is_ring: false,
         }
     }
 
@@ -176,8 +179,9 @@ impl Chains {
         path
     }
 
-    /// The box round what is left of a net when its loose ends are taken off.
-    fn net(&self, chain: &[usize], curves: &[&Curve]) -> Option<Vec<P>> {
+    /// The box round what is left of a net when its loose ends are taken off, and whether that is
+    /// one ring.
+    fn net(&self, chain: &[usize], curves: &[&Curve]) -> Option<(Vec<P>, bool)> {
         let mut left = chain.to_vec();
         // The same line twice goes round nothing.
         let mut straight = BTreeSet::new();
@@ -208,7 +212,10 @@ impl Chains {
             .flat_map(|&i| curves[i].points.clone())
             .collect();
         let [x0, y0, x1, y1] = nestbolt_core::curves::bounds(&points);
-        (!points.is_empty()).then(|| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+        // All of it still hangs together, so if no more than two ends meet anywhere it is one ring.
+        let is_ring = left.len() > 2 && meeting.values().all(|&ends| ends <= 2);
+        let ring = vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        (!points.is_empty()).then_some((ring, is_ring))
     }
 }
 
@@ -248,8 +255,10 @@ pub fn rims(curves: &[(usize, &Curve)], gaps: &[f64], open: f64) -> Vec<Rim> {
         for chain in &lines.chains {
             let mut points = chain.iter().flat_map(|&i| lines.ends[i]);
             let is_net = points.any(|p| lines.meeting(p) > 2);
+            let net = is_net.then(|| lines.net(chain, &shapes)).flatten();
+            let is_ring = net.as_ref().is_some_and(|(_, is_ring)| *is_ring);
             let ring = if is_net {
-                lines.net(chain, &shapes)
+                net.map(|(ring, _)| ring)
             } else {
                 let path = lines.walk(chain, &shapes);
                 let length: f64 = path.windows(2).map(|w| far(w[0], w[1])).sum();
@@ -264,6 +273,7 @@ pub fn rims(curves: &[(usize, &Curve)], gaps: &[f64], open: f64) -> Vec<Rim> {
             found.push(Rim {
                 is_rough: gap > gaps[1],
                 is_net,
+                is_ring,
                 ..Rim::new(objects, ring)
             });
             chain.iter().for_each(|&i| taken[i] = true);

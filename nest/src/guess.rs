@@ -151,7 +151,7 @@ pub fn guesses(objects: &[Object]) -> BTreeMap<String, Guess> {
     let mut close = |layer, selected, lines: &[(usize, &Curve)]| {
         let mut found = rims(lines, &gaps, 0.1);
         // Lines without order, like dimensions side by side: only what they go round counts.
-        found.retain(|r| !r.is_tangle());
+        found.retain(|r| !r.is_tangle() || r.is_ring);
         let used: BTreeSet<usize> = found.iter().flat_map(|r| r.objects.clone()).collect();
         all.extend(found.into_iter().map(|rim| Outline {
             layer,

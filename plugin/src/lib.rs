@@ -258,9 +258,14 @@ impl Nestbolt {
             if let Some(asked) = asked {
                 return Err(not_placed(&asked).into());
             }
-            if let Err(notices) = nest::prepare(&objects, &run.settings) {
-                let first = notices.first().map_or("", |notice| &notice.text);
-                return Err(Refusal { text: not_placed(first), handles: run::handles(&notices) });
+            // What is only told has to be read before anything is placed, like all that Nest has said.
+            let is_new = |warning: &nest::Notice| run.warnings.iter().all(|known| known.text != warning.text);
+            let new = match nest::prepare(&objects, &run.settings) {
+                Err(notices) => notices,
+                Ok(prepared) => prepared.warnings.into_iter().filter(is_new).collect(),
+            };
+            if let Some(first) = new.first() {
+                return Err(Refusal { text: not_placed(&first.text), handles: run::handles(&new) });
             }
         }
         let (right, others) = place::right_of(&now);
