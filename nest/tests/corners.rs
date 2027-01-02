@@ -302,20 +302,61 @@ fn a_question_that_is_not_asked_is_told() {
     assert!(asked > 10 && told > 400, "{asked} {told}");
 }
 
-/// A plate without holes, its corners a little open, in a frame. A line that ends at one of them
-/// makes no mark of it: the frame would be the part.
+/// A plate without holes, its ends a little apart, in a frame. A line that ends at one of them makes
+/// no mark of it: the frame would be the part.
 #[test]
 fn a_line_at_a_corner_makes_no_mark_of_a_plate() {
-    let frame = || rect("F", "FRAME", [-60.0, -60.0], 720.0, 420.0);
+    let asks = |what: &str, plate: &[Object]| {
+        let frame = [rect("F", "FRAME", [-60.0, -60.0], 720.0, 420.0)];
+        let found = proposals(&[plate, &frame].concat());
+        assert!(found.values().any(|p| p.role.is_err()), "{what}");
+    };
     for gap in [0.1, 0.3, 0.45] {
         let stray = |k: &str, [x, y]: P, by: f64| line(k, "PLATE", [x, y], [x + by, y + by]);
-        let one = vec![stray("S", [-0.3 * gap, -0.3 * gap], -20.0)];
-        let two = [&one[..], &[stray("T", [600.0, 300.0], 20.0)]].concat();
-        for strays in [vec![], one, two] {
+        let corner = [-0.3 * gap, -0.3 * gap];
+        let long = vec![stray("S", corner, -20.0)];
+        let two = [&long[..], &[stray("T", [600.0, 300.0], 20.0)]].concat();
+        // Both ends of a line shorter than the gap are one point with the corner.
+        let short = vec![stray("S", corner, -0.3 * gap)];
+        for (what, strays) in [
+            ("no line", vec![]),
+            ("a line", long.clone()),
+            ("two lines", two),
+            ("a short line", short),
+        ] {
             let plate = sides("P", "PLATE", [0.0, 0.0], 600.0, 300.0, gap);
-            let all = [&plate[..], &strays, &[frame()]].concat();
-            let question = proposals(&all)["PLATE"].role.clone();
-            assert!(question.is_err(), "{gap} with {} lines", strays.len());
+            asks(&format!("{gap}, {what}"), &[plate, strays].concat());
+        }
+        // Outlines of one or two pieces.
+        let open = [
+            [gap, 0.0],
+            [600.0, 0.0],
+            [600.0, 300.0],
+            [0.0, 300.0],
+            [0.0, gap],
+        ];
+        let one = vec![polyline("P", "PLATE", &open, false)];
+        let halves = vec![
+            polyline("P", "PLATE", &open[..3], false),
+            polyline(
+                "Q",
+                "PLATE",
+                &[[600.0 - gap, 300.0], open[3], open[4]],
+                false,
+            ),
+        ];
+        let off = (gap / 100.0).to_degrees();
+        let arcs = vec![
+            arc("P", "PLATE", [100.0, 100.0], 100.0, 180.0 + off, 360.0),
+            arc("Q", "PLATE", [100.0, 100.0], 100.0, 0.0, 180.0),
+        ];
+        let at_arcs = vec![stray("S", [-0.3 * gap, 100.0], -20.0)];
+        for (what, plate, strays) in [
+            ("one polyline", one, long.clone()),
+            ("two polylines", halves, long),
+            ("two arcs", arcs, at_arcs),
+        ] {
+            asks(&format!("{gap}, {what}"), &[plate, strays].concat());
         }
     }
 }
